@@ -422,9 +422,13 @@ async function requestDuet(url, options = {}) {
 
 async function connectToDuet(baseUrl) {
   const password = $("#duetPassword").value;
+  if (!password) {
+    logLine("NET", "warming Duet connection via rr_upload");
+    return requestDuet(`${baseUrl}/rr_upload`, { method: "GET" });
+  }
   const url = new URL(`${baseUrl}/rr_connect`);
-  if (password) url.searchParams.set("password", password);
-  logLine("NET", "warming Duet session before upload");
+  url.searchParams.set("password", password);
+  logLine("NET", "authenticating passworded Duet session via rr_connect");
   const result = await requestDuet(url, { method: "GET" });
   if (!result.opaque && Number(result.err) !== 0) throw new Error("Duet rejected that password.");
   return result;
@@ -553,8 +557,7 @@ async function testConnection() {
   button.disabled = true;
   setMachineStatus("Checking…", "is-busy");
   try {
-    await connectToDuet(baseUrl);
-    const result = await requestDuet(`${baseUrl}/rr_upload`, { method: "GET" });
+    const result = await connectToDuet(baseUrl);
     setMachineStatus(result.opaque ? "Request dispatched" : "Duet reachable", result.opaque ? "" : "is-connected");
     showToast(result.opaque ? "Request sent to Duet. A direct page cannot read the board's CORS response." : "Duet is reachable.");
   } catch (error) {
