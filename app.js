@@ -273,6 +273,30 @@ function generateGcode() {
   return `${lines.join("\n")}\n`;
 }
 
+/* ---------- application log ---------- */
+
+const logBuffer = [];
+
+function logLine(level, ...parts) {
+  const time = new Date().toTimeString().slice(0, 8);
+  const text = parts.map((part) => (typeof part === "string" ? part : JSON.stringify(part))).join(" ");
+  logBuffer.push(`[${time}] ${level.padEnd(6)} ${text}`);
+  if (logBuffer.length > 500) logBuffer.shift();
+  $("#logsMeta").textContent = `${logBuffer.length} entries`;
+  const output = $("#logsOutput");
+  if (!output.classList.contains("hidden")) {
+    output.textContent = logBuffer.join("\n");
+    output.scrollTop = output.scrollHeight;
+  }
+}
+
+for (const level of ["warn", "error"]) {
+  const original = console[level].bind(console);
+  console[level] = (...args) => { logLine(level.toUpperCase(), ...args); original(...args); };
+}
+window.addEventListener("error", (event) => logLine("ERROR", `${event.message} @ ${event.filename}:${event.lineno}`));
+window.addEventListener("unhandledrejection", (event) => logLine("ERROR", "Unhandled rejection:", String(event.reason)));
+
 /* ---------- toast + status ---------- */
 
 function showToast(message, type = "") {
@@ -280,11 +304,13 @@ function showToast(message, type = "") {
   toast.textContent = message;
   toast.className = `toast show ${type}`.trim();
   state.toastTimer = setTimeout(() => { toast.className = "toast"; }, 4300);
+  logLine(type === "error" ? "ERROR" : "TOAST", message);
 }
 
 function setMachineStatus(message, mode = "") {
   $("#statusText").textContent = message;
   $("#machineStatus").className = `machine-status ${mode}`.trim();
+  logLine("STATUS", message);
 }
 
 /* ---------- Duet upload ---------- */
@@ -314,15 +340,32 @@ async function requestDuet(url, options = {}) {
   const target = new URL(url, window.location.href);
   const sameOrigin = window.location.protocol !== "file:" && target.origin === window.location.origin;
 
-  // A direct file:// page is necessarily cross-origin to the Duet. `no-cors`
-  // sends exactly one request with the raw POST body, avoiding a failed CORS
-  // attempt followed by a duplicate upload or duplicate M32 start command.
-  const response = await fetch(url, {
-    ...options,
-    ...(sameOrigin ? {} : { mode: "no-cors" }),
-    credentials: "include",
-  });
-  if (!sameOrigin) return { opaque: true };
+  // The Duet keeps few HTTP sockets and drops idle keep-alive connections,
+  // so a request reusing the previous click's connection gets a TCP reset
+  // (Firefox: NS_ERROR_NET_RESET) and browsers never retry a failed POST
+  // themselves. Retrying opens a fresh connection; resending the same
+  // upload or command is harmless.
+  let response;
+  logLine("NET", `${options.method || "GET"} ${url}`);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      // A direct file:// page is necessarily cross-origin to the Duet. `no-cors`
+      // sends exactly one request with the raw POST body, avoiding a failed CORS
+      // attempt followed by a duplicate upload or duplicate M32 start command.
+      response = await fetch(url, {
+        ...options,
+        ...(sameOrigin ? {} : { mode: "no-cors" }),
+        credentials: "include",
+      });
+      break;
+    } catch (error) {
+      logLine("NET", `attempt ${attempt} failed: ${error.message || error}`);
+      if (attempt >= 3) throw new Error("Could not reach the board — the connection keeps resetting. Try again.");
+      await wait(300 * attempt);
+    }
+  }
+  if (!sameOrigin) { logLine("NET", "dispatched (opaque cross-origin response)"); return { opaque: true }; }
+  logLine("NET", `HTTP ${response.status}`);
   if (!response.ok) throw new Error(`Duet returned HTTP ${response.status}`);
   const contentType = response.headers.get("content-type") || "";
   return contentType.includes("application/json") ? response.json() : response.text();
@@ -360,6 +403,7 @@ async function sendToPlotter() {
   try { baseUrl = baseUrlFromEndpoint(); } catch (error) { showToast(error.message, "error"); return; }
   const filename = autoFileName();
   const gcode = generateGcode();
+  logLine("JOB", `${filename}: ${gcode.split("\n").length} lines, ${state.strokes.length} strokes, ${Math.round(gcode.length / 1024)} KB`);
   const uploadUrl = new URL(`${baseUrl}/rr_upload`);
   uploadUrl.searchParams.set("name", `0:/gcodes/${filename}`);
   uploadUrl.searchParams.set("time", new Date().toISOString().slice(0, 19));
@@ -550,6 +594,7 @@ function setSquiggleSource(image) {
   squigglePanel.classList.toggle("hidden", !image);
   plottingBed.classList.toggle("readonly", Boolean(image));
   $(".canvas-actions").classList.toggle("hidden", Boolean(image));
+  $("#retakeButton").classList.toggle("hidden", !(image && state.squigglePreset === "selfie"));
 }
 
 function regenerateSquiggle() {
@@ -563,15 +608,37 @@ function regenerateSquiggle() {
 }
 
 // Emoji are pure black-on-white; camera shots are soft and mid-gray, so the
-// selfie preset trades in extra contrast and finer lines.
+// selfie preset trades in extra contrast and finer lines. The selfie factory
+// values can be overridden from the admin panel (stored in localStorage).
 const SQUIGGLE_PRESETS = {
   premade: { lines: 40, freq: 60, amp: 1.5, bright: 0, contrast: 0, mod: "both" },
-  selfie: { lines: 50, freq: 80, amp: 2, bright: 10, contrast: 40, mod: "both" },
+  selfie: { lines: 45, freq: 90, amp: 1.7, bright: 0, contrast: 40, mod: "AM" },
 };
+
+const SELFIE_PRESET_KEY = "selfiePreset";
+
+function clampNumber(value, min, max, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+}
+
+function getSelfiePreset() {
+  let stored = {};
+  try { stored = JSON.parse(localStorage.getItem(SELFIE_PRESET_KEY)) || {}; } catch { /* corrupted store */ }
+  const factory = SQUIGGLE_PRESETS.selfie;
+  return {
+    lines: clampNumber(stored.lines, 10, 60, factory.lines),
+    freq: clampNumber(stored.freq, 20, 100, factory.freq),
+    amp: clampNumber(stored.amp, 0.1, 3, factory.amp),
+    bright: clampNumber(stored.bright, -100, 100, factory.bright),
+    contrast: clampNumber(stored.contrast, -100, 100, factory.contrast),
+    mod: ["both", "AM", "FM"].includes(stored.mod) ? stored.mod : factory.mod,
+  };
+}
 
 function applySquigglePreset(name) {
   state.squigglePreset = name;
-  const preset = SQUIGGLE_PRESETS[name];
+  const preset = name === "selfie" ? getSelfiePreset() : SQUIGGLE_PRESETS[name];
   for (const [slider, output, value] of [
     ["#sqLines", "#sqLinesValue", preset.lines], ["#sqFreq", "#sqFreqValue", preset.freq],
     ["#sqAmp", "#sqAmpValue", preset.amp], ["#sqBright", "#sqBrightValue", preset.bright],
@@ -584,6 +651,7 @@ function applySquigglePreset(name) {
 }
 
 function applySquiggleSource(image, preset = "premade") {
+  logLine("APP", `squiggle source set (${preset} preset)`);
   applySquigglePreset(preset);
   setSquiggleSource(image);
   showView("draw");
@@ -683,10 +751,10 @@ async function takeSelfie() {
   flash.classList.remove("snap");
   snapButton.disabled = false;
   applySquiggleSource(image, "selfie");
-  showToast("Snap! Tune the sliders, then plot it.");
 }
 
 snapButton.addEventListener("click", takeSelfie);
+$("#retakeButton").addEventListener("click", () => showView("selfie"));
 
 /* ---------- premade pictures ---------- */
 
@@ -742,17 +810,24 @@ drawButton.addEventListener("click", sendToPlotter);
 downloadButton.addEventListener("click", downloadGcode);
 $("#testButton").addEventListener("click", testConnection);
 
+// Keeps casual visitors out of the machine controls. The password lives in
+// this client-side script, so it is a speed bump, not real security.
+const ADMIN_PASSWORD = "meowl";
+
+function lockAdmin() {
+  $("#adminPassword").value = "";
+  $("#adminLock").classList.remove("hidden");
+  $("#adminContent").classList.add("hidden");
+}
+
 adminButton.addEventListener("click", () => {
   const open = adminPanel.classList.contains("hidden");
   adminPanel.classList.toggle("hidden", !open);
   adminPanel.setAttribute("aria-hidden", String(!open));
   adminButton.setAttribute("aria-expanded", String(open));
-  if (open && $("#adminContent").classList.contains("hidden")) $("#adminPassword").focus();
+  lockAdmin(); // every open starts locked; closing forgets the unlock
+  if (open) $("#adminPassword").focus();
 });
-
-// Keeps casual visitors out of the machine controls. The password lives in
-// this client-side script, so it is a speed bump, not real security.
-const ADMIN_PASSWORD = "meowl";
 
 function unlockAdmin() {
   if ($("#adminPassword").value !== ADMIN_PASSWORD) {
@@ -760,7 +835,6 @@ function unlockAdmin() {
     showToast("Wrong password.", "error");
     return;
   }
-  sessionStorage.setItem("adminUnlocked", "1");
   $("#adminLock").classList.add("hidden");
   $("#adminContent").classList.remove("hidden");
 }
@@ -769,10 +843,82 @@ $("#adminUnlock").addEventListener("click", unlockAdmin);
 $("#adminPassword").addEventListener("keydown", (event) => {
   if (event.key === "Enter") unlockAdmin();
 });
-if (sessionStorage.getItem("adminUnlocked") === "1") {
-  $("#adminLock").classList.add("hidden");
-  $("#adminContent").classList.remove("hidden");
+
+/* ---------- logs panel ---------- */
+
+const logsPanel = $("#logsPanel");
+
+function lockLogs() {
+  $("#logsPassword").value = "";
+  $("#logsLock").classList.remove("hidden");
+  $("#logsOutput").classList.add("hidden");
 }
+
+function unlockLogs() {
+  if ($("#logsPassword").value !== ADMIN_PASSWORD) {
+    $("#logsPassword").value = "";
+    showToast("Wrong password.", "error");
+    return;
+  }
+  $("#logsLock").classList.add("hidden");
+  const output = $("#logsOutput");
+  output.classList.remove("hidden");
+  output.textContent = logBuffer.join("\n") || "No log entries yet.";
+  output.scrollTop = output.scrollHeight;
+}
+
+$("#logsButton").addEventListener("click", () => {
+  const open = !logsPanel.classList.contains("open");
+  logsPanel.classList.toggle("open", open);
+  logsPanel.setAttribute("aria-hidden", String(!open));
+  $("#logsButton").setAttribute("aria-expanded", String(open));
+  lockLogs(); // every open starts locked; closing forgets the unlock
+  if (open) $("#logsPassword").focus();
+});
+$("#closeLogs").addEventListener("click", () => $("#logsButton").click());
+$("#logsUnlock").addEventListener("click", unlockLogs);
+$("#logsPassword").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") unlockLogs();
+});
+
+/* ---------- drawing area defaults ---------- */
+
+const DRAWING_AREA_DEFAULTS = [["#workWidth", 120], ["#workHeight", 120], ["#drawFeed", 18000], ["#travelFeed", 30000]];
+
+$("#drawingAreaReset").addEventListener("click", () => {
+  for (const [selector, value] of DRAWING_AREA_DEFAULTS) $(selector).value = value;
+  $("#drawFeedValue").textContent = `${feeds().draw} mm/min`;
+  $("#travelFeedValue").textContent = `${feeds().travel} mm/min`;
+  updateUi();
+  logLine("APP", "drawing area settings reset to defaults");
+});
+
+const selfieDefaultInputs = [
+  ["#defLines", "lines"], ["#defFreq", "freq"], ["#defAmp", "amp"],
+  ["#defBright", "bright"], ["#defContrast", "contrast"], ["#defMod", "mod"],
+];
+
+function populateSelfieDefaults() {
+  const preset = getSelfiePreset();
+  for (const [selector, key] of selfieDefaultInputs) $(selector).value = String(preset[key]);
+}
+
+for (const [selector] of selfieDefaultInputs) {
+  $(selector).addEventListener("change", () => {
+    const stored = {};
+    for (const [inputSelector, key] of selfieDefaultInputs) stored[key] = $(inputSelector).value;
+    localStorage.setItem(SELFIE_PRESET_KEY, JSON.stringify(stored));
+    populateSelfieDefaults(); // reflect clamped values back into the fields
+  });
+}
+
+$("#selfieDefaultsReset").addEventListener("click", () => {
+  localStorage.removeItem(SELFIE_PRESET_KEY);
+  populateSelfieDefaults();
+  showToast("Selfie defaults restored to factory values.");
+});
+
+populateSelfieDefaults();
 
 gcodeButton.addEventListener("click", () => {
   const open = !gcodePanel.classList.contains("open");
@@ -795,3 +941,4 @@ window.addEventListener("resize", resizeCanvas);
 showView("splash");
 resizeCanvas();
 updateUi();
+logLine("APP", "Small Plotter started");

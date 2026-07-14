@@ -14,7 +14,10 @@
         <span>Small Plotter</span>
       </a>
 
-      <button class="ghost admin-toggle" id="adminButton" type="button" title="Machine control" aria-expanded="false" aria-controls="adminPanel">⚙️</button>
+      <div class="topbar-actions">
+        <button class="ghost" id="logsButton" type="button" title="Application logs" aria-expanded="false" aria-controls="logsPanel">📜</button>
+        <button class="ghost" id="adminButton" type="button" title="Machine control" aria-expanded="false" aria-controls="adminPanel">⚙️</button>
+      </div>
     </header>
 
     <div class="admin-panel hidden" id="adminPanel" aria-hidden="true">
@@ -47,7 +50,10 @@
       </section>
 
       <section class="admin-section">
-        <p class="eyebrow">Drawing area</p>
+        <div class="section-heading">
+          <p class="eyebrow">Drawing area</p>
+          <button class="test-button" id="drawingAreaReset" type="button">Reset</button>
+        </div>
         <div class="dimension-inputs">
           <label>Width<input id="workWidth" class="number-input" type="number" min="1" max="1000" value="120" step="1" /><span>mm</span></label>
           <label>Height<input id="workHeight" class="number-input" type="number" min="1" max="1000" value="120" step="1" /><span>mm</span></label>
@@ -56,6 +62,22 @@
         <input id="drawFeed" class="range-input" type="range" min="1000" max="24000" value="18000" step="500" />
         <label for="travelFeed">Travel speed <output id="travelFeedValue">30000 mm/min</output></label>
         <input id="travelFeed" class="range-input" type="range" min="1000" max="36000" value="30000" step="500" />
+      </section>
+
+      <section class="admin-section">
+        <div class="section-heading">
+          <p class="eyebrow">Selfie defaults</p>
+          <button class="test-button" id="selfieDefaultsReset" type="button">Reset</button>
+        </div>
+        <div class="selfie-defaults-grid">
+          <label>Lines<input id="defLines" class="number-input" type="number" min="10" max="60" step="1" /></label>
+          <label>Frequency<input id="defFreq" class="number-input" type="number" min="20" max="100" step="1" /></label>
+          <label>Amplitude<input id="defAmp" class="number-input" type="number" min="0.1" max="3" step="0.1" /></label>
+          <label>Brightness<input id="defBright" class="number-input" type="number" min="-100" max="100" step="1" /></label>
+          <label>Contrast<input id="defContrast" class="number-input" type="number" min="-100" max="100" step="1" /></label>
+          <label>Modulation<select id="defMod" class="mod-select"><option value="both">Both</option><option value="AM">AM</option><option value="FM">FM</option></select></label>
+        </div>
+        <p class="connection-note">Applied when a selfie is taken. Reset restores the factory values.</p>
       </section>
 
       <section class="admin-section">
@@ -110,9 +132,12 @@
           <button id="clearButton" type="button" disabled>🗑 Clear</button>
         </div>
 
-        <button class="primary big draw-button" id="drawButton" type="button" disabled>
-          <span class="draw-button-word">🖨️ Draw it!</span>
-        </button>
+        <div class="draw-row">
+          <button class="big hidden" id="retakeButton" type="button">🤳 Retake selfie</button>
+          <button class="primary big draw-button" id="drawButton" type="button" disabled>
+            <span class="draw-button-word">🖨️ Draw it!</span>
+          </button>
+        </div>
       </section>
 
       <section class="view hidden" id="viewSelfie">
@@ -143,6 +168,21 @@
         <button class="close-button" id="closeGcode" type="button" aria-label="Close G-code panel">×</button>
       </div>
       <pre id="gcodePreview">Start drawing to see the generated G-code.</pre>
+    </aside>
+
+    <aside class="gcode-panel" id="logsPanel" aria-hidden="true">
+      <div class="gcode-header">
+        <div><p class="eyebrow">Application logs</p><strong id="logsMeta">0 entries</strong></div>
+        <button class="close-button" id="closeLogs" type="button" aria-label="Close logs panel">×</button>
+      </div>
+      <div class="logs-lock" id="logsLock">
+        <label for="logsPassword">Admin password</label>
+        <div class="logs-lock-row">
+          <input id="logsPassword" type="password" placeholder="Admin password" autocomplete="off" />
+          <button id="logsUnlock" type="button">Unlock</button>
+        </div>
+      </div>
+      <pre id="logsOutput" class="hidden"></pre>
     </aside>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
