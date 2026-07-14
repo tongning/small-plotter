@@ -145,6 +145,8 @@ button.ghost:hover { background: #e8ebf2; }
 .admin-actions { display: flex; gap: 8px; }
 .admin-actions button { flex: 1; font-size: 13px; padding: 7px 8px; }
 .code-icon, .download-icon { margin-right: 4px; color: var(--accent); font-family: var(--mono); }.download-icon { font-size: 15px; }
+.danger-button { width: 100%; color: #a13333; border-color: #e1b9b9; background: #fff8f8; font-size: 12px; }
+.danger-button:hover { color: #842626; border-color: #d89b9b; background: #ffeded; }
 
 /* ---------- stage ---------- */
 
@@ -241,6 +243,8 @@ button.ghost:hover { background: #e8ebf2; }
 /* ---------- premade ---------- */
 
 .premade-hint { margin: 0; color: var(--muted); }
+.premade-section { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.premade-section h2, .saved-gallery-section h2 { margin: 0; font-size: 20px; }
 .premade-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; width: min(440px, 92vw); }
 .premade-card {
   aspect-ratio: 1 / 1;
@@ -249,6 +253,26 @@ button.ghost:hover { background: #e8ebf2; }
   box-shadow: 0 2px 10px rgba(20, 20, 60, 0.08);
 }
 .premade-card:hover { border-color: var(--accent); background: var(--accent-soft); }
+
+.saved-gallery-section { width: min(980px, 94vw); padding-top: 24px; border-top: 1px solid var(--line); }
+.gallery-heading { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.gallery-heading p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+.gallery-heading label { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.gallery-heading select { padding: 7px 28px 7px 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); color: var(--ink); font: inherit; }
+.gallery-status { margin: 24px 0; color: var(--muted); text-align: center; }
+.saved-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 16px; }
+.saved-drawing-card { position: relative; min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--card); box-shadow: 0 2px 10px rgba(20, 20, 60, .08); transition: transform .15s, border-color .15s; }
+.saved-drawing-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.saved-card-open { display: block; width: 100%; padding: 0; overflow: hidden; text-align: left; border: 0; border-radius: 13px; background: var(--card); }
+.saved-card-open:hover { background: var(--card); }
+.saved-drawing-card canvas { display: block; width: 100%; height: auto; aspect-ratio: 1; background: #fff; border-bottom: 1px solid var(--line-light); }
+.saved-card-copy { display: block; padding: 11px 12px 12px; }
+.saved-card-copy strong, .saved-card-copy span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saved-card-copy strong { font-size: 14px; }
+.saved-card-copy span { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.saved-card-meta { display: flex !important; justify-content: space-between; gap: 8px; margin-top: 8px !important; color: var(--quiet) !important; font-size: 11px !important; }
+.gallery-delete-button { position: absolute; z-index: 2; top: 8px; right: 8px; padding: 6px 9px; border-color: #d99898; background: #fff; color: #9d2929; font-size: 11px; box-shadow: 0 2px 8px rgba(80, 20, 20, .15); }
+.gallery-delete-button:hover { background: #ffe9e9; }
 
 .plotting-bed {
   position: relative;
@@ -261,14 +285,21 @@ button.ghost:hover { background: #e8ebf2; }
   touch-action: none;
   cursor: crosshair;
 }
-canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
+#drawCanvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
 .corner-mark { position: absolute; z-index: 3; width: 14px; height: 14px; border-color: var(--quiet); pointer-events: none; }
 .top-left { top: -6px; left: -6px; border-top: 1px solid; border-left: 1px solid; }.top-right { top: -6px; right: -6px; border-top: 1px solid; border-right: 1px solid; }
 .bottom-left { bottom: -6px; left: -6px; border-bottom: 1px solid; border-left: 1px solid; }.bottom-right { bottom: -6px; right: -6px; border-bottom: 1px solid; border-right: 1px solid; }
 
-.canvas-actions { display: flex; gap: 8px; }
+.drawing-tools, .canvas-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.drawing-tools button { padding: 7px 11px; color: var(--muted); font-size: 12px; }
+.drawing-tools button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.saved-drawing-banner { width: min(92vw, 64vh, 620px); display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid #cbd6ff; border-radius: 10px; background: var(--accent-soft); color: var(--accent-text); }
+.saved-drawing-banner p { margin: 0; font-size: 16px; }
+.saved-drawing-banner span { color: var(--muted); font-size: 12px; white-space: nowrap; }
 
 .draw-row { display: flex; gap: 10px; margin-top: 6px; flex-wrap: wrap; justify-content: center; }
+.save-drawing-button { color: var(--accent-text); border-color: #bdc9fb; background: var(--accent-soft); }
+.save-drawing-button:hover:not(:disabled) { background: #e1e7ff; }
 
 /* ---------- gcode panel ---------- */
 
@@ -291,6 +322,27 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
 .logs-lock-row button { background: #26263c; border: 1px solid #4b4b66; color: #f2f4f8; font-size: 13px; }
 .logs-lock-row button:hover { background: #2c2c46; }
 
+/* ---------- save drawing modal ---------- */
+
+.modal-backdrop { position: fixed; z-index: 30; inset: 0; display: grid; place-items: center; padding: 18px; background: rgba(15, 15, 30, .6); backdrop-filter: blur(3px); }
+.save-drawing-dialog { width: min(460px, 100%); max-height: calc(100vh - 36px); overflow-y: auto; padding: 22px; border-radius: 16px; background: var(--card); box-shadow: 0 18px 60px rgba(10, 10, 30, .35); }
+.modal-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+.modal-heading .eyebrow { margin-bottom: 4px; }
+.modal-heading h2 { margin: 0; font-size: 23px; }
+.modal-close { width: 30px; height: 30px; padding: 0; border: 0; background: transparent; color: var(--muted); font-size: 24px; line-height: 1; }
+.save-drawing-dialog canvas { display: block; width: min(100%, 300px); height: auto; margin: 16px auto 8px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.save-preview-caption { margin: 0 0 17px; text-align: center; color: var(--muted); }
+.save-preview-caption strong { color: var(--ink); }
+.save-drawing-dialog > label { display: block; margin: 11px 0 6px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.save-drawing-dialog > input { width: 100%; height: 40px; padding: 0 11px; outline: 0; border: 1px solid var(--line); border-radius: 9px; font: inherit; }
+.save-drawing-dialog > input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(74, 108, 247, .12); }
+.public-save-note { margin: 16px 0; padding: 11px 12px; border-radius: 9px; background: var(--accent-soft); color: #465274; font-size: 12px; line-height: 1.45; }
+.modal-actions { display: flex; justify-content: end; gap: 9px; }
+.save-submit { min-width: 132px; }
+.saving-spinner { display: none; width: 14px; height: 14px; margin-right: 7px; vertical-align: -2px; border: 2px solid rgba(255,255,255,.45); border-top-color: #fff; border-radius: 50%; animation: savingSpin .7s linear infinite; }
+.save-submit.saving .saving-spinner { display: inline-block; }
+@keyframes savingSpin { to { transform: rotate(360deg); } }
+
 /* ---------- toast ---------- */
 
 .toast { position: fixed; z-index: 20; left: 50%; bottom: 28px; max-width: min(420px, calc(100vw - 36px)); padding: 12px 22px; transform: translate(-50%, 25px); border-radius: 999px; background: var(--ink); color: #fff; box-shadow: 0 4px 14px rgba(0, 0, 0, .25); opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; font-size: 15px; }
@@ -303,4 +355,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
   .brand { font-size: 16px; }
   .stage { padding-top: 24px; }
   button.big { font-size: 18px; padding: 11px 22px; }
+  .gallery-heading { align-items: start; flex-direction: column; }
+  .saved-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .saved-drawing-banner { align-items: start; flex-direction: column; }
 }

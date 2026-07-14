@@ -21,7 +21,7 @@
     </header>
 
     <div class="admin-panel hidden" id="adminPanel" aria-hidden="true">
-      <h3>Machine control</h3>
+      <h3>Admin</h3>
 
       <div class="admin-lock" id="adminLock">
         <label for="adminPassword">Password</label>
@@ -46,7 +46,7 @@
         <input id="duetEndpoint" class="text-input mono-input" type="url" inputmode="url" placeholder="http://192.168.1.42" autocomplete="url" spellcheck="false" />
         <label for="duetPassword">Password <span>(optional)</span></label>
         <input id="duetPassword" class="text-input" type="password" placeholder="Only if your Duet requires one" autocomplete="current-password" />
-        <p class="connection-note">Upload destination: <code>0:/gcodes/</code> · file names are auto-generated</p>
+        <p class="connection-note">Upload destination: <code>0:/gcodes/small-plotter.gcode</code> · each job replaces the previous file</p>
       </section>
 
       <section class="admin-section">
@@ -78,6 +78,17 @@
           <label>Modulation<select id="defMod" class="mod-select"><option value="both">Both</option><option value="AM">AM</option><option value="FM">FM</option></select></label>
         </div>
         <p class="connection-note">Applied when a selfie is taken. Reset restores the factory values.</p>
+      </section>
+
+      <section class="admin-section">
+        <p class="eyebrow">Saved drawings</p>
+        <label class="toggle-row" for="galleryDeleteMode">
+          <input id="galleryDeleteMode" type="checkbox" />
+          <span class="toggle-ui" aria-hidden="true"></span>
+          <span>Show delete buttons</span>
+        </label>
+        <button class="danger-button" id="deleteAllDrawings" type="button">Delete all saved drawings</button>
+        <p class="connection-note">Delete controls appear in the public drawings gallery while this panel stays unlocked.</p>
       </section>
 
       <section class="admin-section">
@@ -120,10 +131,22 @@
           <div class="sq-reset-row"><button id="sqReset" type="button">↺ Reset settings</button></div>
         </div>
 
+        <div class="saved-drawing-banner hidden" id="savedDrawingBanner">
+          <p id="savedDrawingAttribution"></p>
+          <span id="savedDrawingPrints"></span>
+        </div>
+
         <div class="plotting-bed" id="plottingBed">
           <div class="corner-mark top-left"></div><div class="corner-mark top-right"></div>
           <div class="corner-mark bottom-left"></div><div class="corner-mark bottom-right"></div>
           <canvas id="drawCanvas" aria-label="Drawing canvas. Drag or draw with your pen, mouse, or touch."></canvas>
+        </div>
+
+        <div class="drawing-tools" id="drawingTools" role="toolbar" aria-label="Drawing tools">
+          <button class="active" data-drawing-tool="pencil" type="button" aria-pressed="true">✏️ Pencil</button>
+          <button data-drawing-tool="line" type="button" aria-pressed="false">╱ Line</button>
+          <button data-drawing-tool="rectangle" type="button" aria-pressed="false">▭ Rectangle</button>
+          <button data-drawing-tool="ellipse" type="button" aria-pressed="false">◯ Ellipse</button>
         </div>
 
         <div class="canvas-actions">
@@ -133,6 +156,7 @@
         </div>
 
         <div class="draw-row">
+          <button class="big save-drawing-button" id="saveDrawingButton" type="button" disabled>💾 Save drawing</button>
           <button class="big hidden" id="retakeButton" type="button">🤳 Retake selfie</button>
           <button class="primary big draw-button" id="drawButton" type="button" disabled>
             <span class="draw-button-word">🖨️ Draw it!</span>
@@ -157,8 +181,28 @@
         <div class="view-top">
           <button class="ghost" id="backFromPremade" type="button">← Back</button>
         </div>
-        <p class="premade-hint">Pick a picture to turn into a squiggle plot:</p>
-        <div class="premade-grid" id="premadeGrid"></div>
+        <section class="premade-section">
+          <h2>Built-in pictures</h2>
+          <p class="premade-hint">Pick a picture to turn into a squiggle plot:</p>
+          <div class="premade-grid" id="premadeGrid"></div>
+        </section>
+
+        <section class="saved-gallery-section">
+          <div class="gallery-heading">
+            <div>
+              <h2>Saved drawings</h2>
+              <p>Drawings shared publicly by visitors.</p>
+            </div>
+            <label for="gallerySort">Sort
+              <select id="gallerySort">
+                <option value="recent">Most recent</option>
+                <option value="popular">Most popular</option>
+              </select>
+            </label>
+          </div>
+          <p class="gallery-status" id="galleryStatus">Loading saved drawings…</p>
+          <div class="saved-gallery" id="savedGallery"></div>
+        </section>
       </section>
     </main>
 
@@ -184,6 +228,29 @@
       </div>
       <pre id="logsOutput" class="hidden"></pre>
     </aside>
+
+    <div class="modal-backdrop hidden" id="saveDrawingModal" role="dialog" aria-modal="true" aria-labelledby="saveDrawingTitle">
+      <form class="save-drawing-dialog" id="saveDrawingForm">
+        <div class="modal-heading">
+          <div>
+            <p class="eyebrow">Share your artwork</p>
+            <h2 id="saveDrawingTitle">Save drawing</h2>
+          </div>
+          <button class="modal-close" id="closeSaveDrawing" type="button" aria-label="Close">×</button>
+        </div>
+        <canvas id="saveDrawingPreview" width="420" height="420" aria-label="Preview of drawing to save"></canvas>
+        <p class="save-preview-caption"><strong id="savePreviewName">Your drawing</strong> by <span id="savePreviewArtist">Your name</span></p>
+        <label for="drawingName">Name of drawing</label>
+        <input id="drawingName" type="text" maxlength="60" placeholder="e.g. Moon Garden" required autocomplete="off" />
+        <label for="drawerName">Name of drawer</label>
+        <input id="drawerName" type="text" maxlength="60" placeholder="e.g. Sam" required autocomplete="name" />
+        <p class="public-save-note">🌍 This drawing will be saved publicly so other people can view and print it. A copy is also kept in this browser.</p>
+        <div class="modal-actions">
+          <button id="cancelSaveDrawing" type="button">Cancel</button>
+          <button class="primary save-submit" id="confirmSaveDrawing" type="submit"><span class="saving-spinner" aria-hidden="true"></span><span class="save-submit-label">Save publicly</span></button>
+        </div>
+      </form>
+    </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="app.js"></script>

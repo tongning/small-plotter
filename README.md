@@ -1,15 +1,18 @@
 # Small Plotter
 
-A server-free drawing page for a pen plotter running RepRapFirmware / Duet Web Control.
+A drawing and public artwork gallery for a pen plotter running RepRapFirmware / Duet Web Control.
 
 ## Use
 
-1. Open `index.html` directly in a modern desktop browser.
-2. Enter the board endpoint, for example `http://192.168.1.42/rr_upload`.
-3. Set the physical drawing area to a safe rectangle within the machine's X/Y travel.
-4. Draw, then click **Draw**. The job is uploaded as `0:/gcodes/<file>.gcode` and starts immediately when **Start after upload** is enabled.
+1. Run `node server.mjs` (defaults to `http://127.0.0.1:8080`).
+2. Open that address in a modern desktop browser.
+3. Enter the board endpoint, for example `http://192.168.1.42/rr_upload`.
+4. Set the physical drawing area to a safe rectangle within the machine's X/Y travel.
+5. Draw with the pencil, line, rectangle, or ellipse tool, then click **Draw it!**. The job is uploaded as `0:/gcodes/small-plotter.gcode` and starts immediately when **Start after upload** is enabled.
 
-The app keeps its artwork only in the browser; there is no server or build step.
+There is no build step or package install. Public saved drawings and their print counts are stored in `.data/drawings.json`; `.data/` is intentionally ignored by Git. Each saved drawing is also copied to that browser's `localStorage`, so the artist retains a local copy if the public server is temporarily unavailable.
+
+The **Pick a premade picture** view includes the public saved-drawings gallery, sortable by recency or popularity. Popularity is the number of times a saved drawing has been sent to the plotter. Unlocking the admin panel can temporarily show per-drawing delete buttons or permanently delete the full gallery after confirmation.
 
 ## Generated G-code
 
@@ -36,7 +39,7 @@ G28
 M84
 ```
 
-`rr_upload` receives a raw POST body, not multipart form data. Uploads include a CRC32, wait for the firmware's upload-status response, and verify the saved byte count with `rr_fileinfo` before `M32` is sent. The app warms the Duet HTTP connection with `GET rr_upload` before each upload to avoid stale keep-alive resets seen in Firefox (`rr_connect` is used only when a password is entered). Upload POSTs use one controlled recovery attempt with the same filename and CRC; the start command is never retried because doing so could restart a running plot.
+`rr_upload` receives a raw POST body, not multipart form data. Uploads include a CRC32, wait for the firmware's upload-status response, and verify the saved byte count with `rr_fileinfo` before `M32` is sent. The previous `small-plotter.gcode` is removed before each upload, so the stable filename does not accumulate jobs or allow an equally-sized old file to satisfy verification. The app warms the Duet HTTP connection with `GET rr_upload` before each upload to avoid stale keep-alive resets seen in Firefox (`rr_connect` is used only when a password is entered). Upload POSTs use one controlled recovery attempt with the same filename and CRC; the start command is never retried because doing so could restart a running plot.
 
 For full upload confirmation, serve this page over HTTP and allow its origin in RepRapFirmware with `M586`. When opened directly as a `file://` page without CORS permission, browser security makes Duet responses opaque. In that mode the app serializes the upload-status and file-info requests and waits for an SD-card completion barrier before starting, but it cannot display the returned JSON. Use Duet Web Control to monitor or stop the running job.
 

@@ -1,4 +1,4 @@
-/* Small Plotter — standalone browser application, no server required. */
+/* Small Plotter browser application. */
 
 const PEN_DOWN = ["M280 P0 S115", "G4 P25"];
 const PEN_UP = ["M280 P0 S95", "G4 P25"];
@@ -8,6 +8,8 @@ const JOB_END = ["M280 P0 S50", "G4 P40", "G28", "M84"];
 const INK = "#4a6cf7";
 const SOURCE_SIZE = 480; // px; square raster used for selfie / premade squiggling
 const PREMADE = ["😀", "🐱", "⭐", "❤️", "🌷", "🚀"];
+const PLOT_FILENAME = "small-plotter.gcode";
+const SAVED_DRAWINGS_KEY = "smallPlotter.savedDrawings.v1";
 
 const state = {
   strokes: [],
@@ -19,9 +21,16 @@ const state = {
   previewGcode: "",
   toastTimer: null,
   sendInProgress: false,
+  drawingTool: "pencil",
+  shapeStart: null,
+  galleryDrawing: null,
+  galleryDrawings: [],
+  galleryDeleteMode: false,
+  adminUnlocked: false,
 };
 
 const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const canvas = $("#drawCanvas");
 const ctx = canvas.getContext("2d");
 const plottingBed = $("#plottingBed");
@@ -37,6 +46,7 @@ const gcodePanel = $("#gcodePanel");
 const squigglePanel = $("#squigglePanel");
 const cameraVideo = $("#cameraVideo");
 const snapButton = $("#snapButton");
+const saveDrawingButton = $("#saveDrawingButton");
 const toast = $("#toast");
 
 function safeNumber(value, fallback, minimum = 0) {
@@ -131,6 +141,33 @@ function smoothStroke(points) {
   return simplifyStroke(chaikin(simplifyStroke(points)), 0.0004);
 }
 
+function cloneStroke(stroke) {
+  const copy = stroke.map((point) => ({ x: point.x, y: point.y }));
+  if (stroke.shape) copy.shape = true;
+  if (stroke.squiggle) copy.squiggle = true;
+  return copy;
+}
+
+function cloneStrokes(strokes) {
+  return strokes.map(cloneStroke);
+}
+
+function serializeStrokes(strokes) {
+  return strokes.map((stroke) => ({
+    points: stroke.map((point) => ({ x: point.x, y: point.y })),
+    shape: Boolean(stroke.shape),
+  }));
+}
+
+function deserializeStrokes(strokes) {
+  if (!Array.isArray(strokes)) return [];
+  return strokes.map((savedStroke) => {
+    const stroke = (savedStroke.points || []).map((point) => ({ x: Number(point.x), y: Number(point.y) }));
+    if (savedStroke.shape) stroke.shape = true;
+    return stroke;
+  }).filter((stroke) => stroke.length > 0);
+}
+
 /* ---------- views ---------- */
 
 const views = {
@@ -145,6 +182,7 @@ function showView(name) {
   if (name === "selfie") startCamera();
   else stopCamera();
   if (name === "draw") resizeCanvas();
+  if (name === "premade") loadGallery();
 }
 
 /* ---------- drawing canvas ---------- */
@@ -170,30 +208,41 @@ function resizeCanvas() {
   render();
 }
 
-function drawStroke(stroke) {
+function drawStrokeOn(targetContext, size, stroke, lineWidth = 1.35) {
   if (!stroke.length) return;
-  const size = state.canvasSize;
-  ctx.strokeStyle = INK;
-  ctx.lineWidth = 1.35;
-  ctx.lineJoin = "round";
-  ctx.lineCap = "round";
-  ctx.beginPath();
+  targetContext.strokeStyle = INK;
+  targetContext.lineWidth = lineWidth;
+  targetContext.lineJoin = "round";
+  targetContext.lineCap = "round";
+  targetContext.beginPath();
   if (stroke.length === 1) {
-    ctx.fillStyle = INK;
-    ctx.arc(stroke[0].x * size, stroke[0].y * size, .68, 0, Math.PI * 2);
-    ctx.fill();
+    targetContext.fillStyle = INK;
+    targetContext.arc(stroke[0].x * size, stroke[0].y * size, Math.max(.68, lineWidth / 2), 0, Math.PI * 2);
+    targetContext.fill();
+    return;
+  }
+  if (stroke.shape) {
+    targetContext.moveTo(stroke[0].x * size, stroke[0].y * size);
+    for (let index = 1; index < stroke.length; index += 1) {
+      targetContext.lineTo(stroke[index].x * size, stroke[index].y * size);
+    }
+    targetContext.stroke();
     return;
   }
   // Quadratic curves through segment midpoints keep the live line smooth.
-  ctx.moveTo(stroke[0].x * size, stroke[0].y * size);
+  targetContext.moveTo(stroke[0].x * size, stroke[0].y * size);
   for (let i = 1; i < stroke.length - 1; i += 1) {
     const midX = (stroke[i].x + stroke[i + 1].x) / 2 * size;
     const midY = (stroke[i].y + stroke[i + 1].y) / 2 * size;
-    ctx.quadraticCurveTo(stroke[i].x * size, stroke[i].y * size, midX, midY);
+    targetContext.quadraticCurveTo(stroke[i].x * size, stroke[i].y * size, midX, midY);
   }
   const last = stroke[stroke.length - 1];
-  ctx.lineTo(last.x * size, last.y * size);
-  ctx.stroke();
+  targetContext.lineTo(last.x * size, last.y * size);
+  targetContext.stroke();
+}
+
+function drawStroke(stroke) {
+  drawStrokeOn(ctx, state.canvasSize, stroke);
 }
 
 function render() {
@@ -205,11 +254,17 @@ function render() {
 function updateUi() {
   const hasStrokes = state.strokes.length > 0;
   const squiggleMode = Boolean(state.sourceImage);
+  const readonly = squiggleMode || Boolean(state.galleryDrawing);
   drawButton.disabled = !hasStrokes;
-  undoButton.disabled = squiggleMode || !state.undoStack.length;
-  redoButton.disabled = squiggleMode || !state.redoStack.length;
-  clearButton.disabled = squiggleMode || !hasStrokes;
+  undoButton.disabled = readonly || !state.undoStack.length;
+  redoButton.disabled = readonly || !state.redoStack.length;
+  clearButton.disabled = readonly || !hasStrokes;
   downloadButton.disabled = !hasStrokes;
+  saveDrawingButton.disabled = readonly || !hasStrokes;
+  saveDrawingButton.classList.toggle("hidden", readonly);
+  $("#drawingTools").classList.toggle("hidden", readonly);
+  $(".canvas-actions").classList.toggle("hidden", readonly);
+  plottingBed.classList.toggle("readonly", readonly);
   // Squiggle jobs carry thousands of points; only build the preview text
   // while the panel is actually showing it.
   if (gcodePanel.classList.contains("open")) refreshGcodePreview();
@@ -229,8 +284,8 @@ function penDown(lines) { lines.push(...PEN_DOWN); }
 
 function plotReadyStroke(stroke) {
   // Squiggle lines are already smooth sine curves — rounding them again only
-  // bloats the job, so they just get a light simplify.
-  return stroke.squiggle ? simplifyStroke(stroke, 0.0004) : smoothStroke(stroke);
+  // bloats the job. Shape strokes also keep their exact corners/curves.
+  return stroke.squiggle || stroke.shape ? simplifyStroke(stroke, 0.0004) : smoothStroke(stroke);
 }
 
 function generateGcode() {
@@ -353,11 +408,8 @@ function baseUrlFromEndpoint() {
   return url.toString().replace(/\/$/, "");
 }
 
-// Timestamped names keep repeat jobs from overwriting each other on the SD card.
 function autoFileName() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, "0");
-  return `plot-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.gcode`;
+  return PLOT_FILENAME;
 }
 
 async function requestDuet(url, options = {}) {
@@ -505,14 +557,26 @@ async function verifyUploadedFile(baseUrl, filename, expectedBytes, jobId, optio
 
 async function uploadGcode(baseUrl, filename, gcode, jobId) {
   const payload = gcodeUploadPayload(gcode);
+  const deleteUrl = new URL(`${baseUrl}/rr_delete`);
+  deleteUrl.searchParams.set("name", `0:/gcodes/${filename}`);
   const uploadUrl = new URL(`${baseUrl}/rr_upload`);
   uploadUrl.searchParams.set("name", `0:/gcodes/${filename}`);
   uploadUrl.searchParams.set("time", new Date().toISOString().slice(0, 19));
   uploadUrl.searchParams.set("crc32", payload.crc32);
   logLine("UPLOAD", `${jobId} prepared ${payload.byteLength} bytes crc32=${payload.crc32}`);
 
+  // The filename is intentionally stable. Remove the previous job before the
+  // new POST so rr_fileinfo cannot mistake an equally-sized old file for the
+  // upload currently being finalized.
+  try {
+    const deleted = await requestDuet(deleteUrl, { method: "GET" });
+    logLine("UPLOAD", `${jobId} previous fixed-name job ${deleted.opaque ? "delete dispatched" : "cleared or absent"}`);
+  } catch (error) {
+    logLine("UPLOAD", `${jobId} could not pre-clear old file: ${error.message || error}`);
+  }
+
   // One recovery attempt handles a stale Firefox keep-alive connection. It
-  // uses the same unique filename and CRC, so a complete first attempt is
+  // uses the same fixed filename and CRC, so a complete first attempt is
   // replaced with identical bytes and a partial attempt is repaired.
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const startedAt = performance.now();
@@ -576,6 +640,7 @@ async function sendToPlotter() {
   try { baseUrl = baseUrlFromEndpoint(); } catch (error) { showToast(error.message, "error"); return; }
   const filename = autoFileName();
   const gcode = generateGcode();
+  const galleryDrawingForPrint = state.galleryDrawing ? { ...state.galleryDrawing } : null;
   const jobId = filename.replace(/\.gcode$/, "");
   logLine("JOB", `${jobId} queued: ${gcode.split("\n").length} lines, ${state.strokes.length} strokes, ${Math.round(gcode.length / 1024)} KB, start=${$("#startAfterUpload").checked}`);
 
@@ -611,6 +676,7 @@ async function sendToPlotter() {
       logLine("JOB", `${jobId} M32 ${runResult.opaque ? "dispatched with opaque response" : "accepted"}`);
       setMachineStatus("Job started", "is-connected");
       showToast(upload.opaque ? `${filename} uploaded; start command dispatched.` : `${filename} verified and started.`);
+      void recordGalleryPrint(galleryDrawingForPrint);
     } else {
       setMachineStatus("Job uploaded", "is-connected");
       showToast(upload.opaque ? `${filename} uploaded after completion barrier.` : `${filename} verified in 0:/gcodes/.`);
@@ -652,12 +718,51 @@ function addPoint(event) {
   if (!last || distance(last, point) > 0.0014) state.activeStroke.push(point);
 }
 
+function shapeStroke(tool, start, end) {
+  let points;
+  if (tool === "line") {
+    points = [start, end];
+  } else if (tool === "rectangle") {
+    points = [
+      start,
+      { x: end.x, y: start.y },
+      end,
+      { x: start.x, y: end.y },
+      start,
+    ];
+  } else {
+    const centerX = (start.x + end.x) / 2;
+    const centerY = (start.y + end.y) / 2;
+    const radiusX = Math.abs(end.x - start.x) / 2;
+    const radiusY = Math.abs(end.y - start.y) / 2;
+    points = Array.from({ length: 65 }, (_, index) => {
+      const angle = index / 64 * Math.PI * 2;
+      return { x: centerX + Math.cos(angle) * radiusX, y: centerY + Math.sin(angle) * radiusY };
+    });
+  }
+  points.shape = true;
+  return points;
+}
+
+function setDrawingTool(tool) {
+  if (!["pencil", "line", "rectangle", "ellipse"].includes(tool)) return;
+  state.drawingTool = tool;
+  for (const button of $$('[data-drawing-tool]')) {
+    const active = button.dataset.drawingTool === tool;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  logLine("DRAW", `tool=${tool}`);
+}
+
 canvas.addEventListener("pointerdown", (event) => {
-  if (state.sourceImage) return; // squiggle mode: the sliders own the canvas
+  if (state.sourceImage || state.galleryDrawing) return;
   if (event.button !== undefined && event.button !== 0) return;
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
-  state.activeStroke = [normalizedEventPoint(event)];
+  const point = normalizedEventPoint(event);
+  state.shapeStart = point;
+  state.activeStroke = state.drawingTool === "pencil" ? [point] : shapeStroke(state.drawingTool, point, point);
   updateUi();
   render();
 });
@@ -665,8 +770,12 @@ canvas.addEventListener("pointerdown", (event) => {
 canvas.addEventListener("pointermove", (event) => {
   if (!state.activeStroke) return;
   event.preventDefault();
-  const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
-  for (const pointEvent of coalesced.length ? coalesced : [event]) addPoint(pointEvent);
+  if (state.drawingTool === "pencil") {
+    const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
+    for (const pointEvent of coalesced.length ? coalesced : [event]) addPoint(pointEvent);
+  } else {
+    state.activeStroke = shapeStroke(state.drawingTool, state.shapeStart, normalizedEventPoint(event));
+  }
   render();
 });
 
@@ -676,12 +785,17 @@ function finishStroke(event) {
   snapshot();
   state.strokes = state.strokes.concat([state.activeStroke]);
   state.activeStroke = null;
+  state.shapeStart = null;
   render();
   updateUi();
 }
 
 canvas.addEventListener("pointerup", finishStroke);
 canvas.addEventListener("pointercancel", finishStroke);
+
+for (const button of $$('[data-drawing-tool]')) {
+  button.addEventListener("click", () => setDrawingTool(button.dataset.drawingTool));
+}
 
 function undo() {
   if (!state.undoStack.length) return;
@@ -776,8 +890,6 @@ function squiggleStrokes(image) {
 function setSquiggleSource(image) {
   state.sourceImage = image;
   squigglePanel.classList.toggle("hidden", !image);
-  plottingBed.classList.toggle("readonly", Boolean(image));
-  $(".canvas-actions").classList.toggle("hidden", Boolean(image));
   $("#retakeButton").classList.toggle("hidden", !(image && state.squigglePreset === "selfie"));
 }
 
@@ -836,6 +948,7 @@ function applySquigglePreset(name) {
 
 function applySquiggleSource(image, preset = "premade") {
   logLine("APP", `squiggle source set (${preset} preset)`);
+  clearGalleryDrawing();
   applySquigglePreset(preset);
   setSquiggleSource(image);
   showView("draw");
@@ -965,23 +1078,358 @@ for (const emoji of PREMADE) {
   $("#premadeGrid").appendChild(button);
 }
 
+/* ---------- saved drawings gallery ---------- */
+
+let galleryLoadSequence = 0;
+
+function createDrawingId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function localDrawings() {
+  try {
+    const drawings = JSON.parse(localStorage.getItem(SAVED_DRAWINGS_KEY));
+    return Array.isArray(drawings) ? drawings : [];
+  } catch (error) {
+    logLine("GALLERY", `could not read local drawings: ${error.message || error}`);
+    return [];
+  }
+}
+
+function writeLocalDrawings(drawings) {
+  try {
+    localStorage.setItem(SAVED_DRAWINGS_KEY, JSON.stringify(drawings));
+    return true;
+  } catch (error) {
+    logLine("GALLERY", `could not write local drawings: ${error.message || error}`);
+    return false;
+  }
+}
+
+function upsertLocalDrawing(drawing) {
+  const drawings = localDrawings();
+  const index = drawings.findIndex((item) => item.id === drawing.id);
+  if (index === -1) drawings.push(drawing);
+  else drawings[index] = drawing;
+  return writeLocalDrawings(drawings);
+}
+
+function removeLocalDrawing(id) {
+  return writeLocalDrawings(localDrawings().filter((drawing) => drawing.id !== id));
+}
+
+async function galleryRequest(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      ...(options.body ? { "content-type": "application/json" } : {}),
+      ...options.headers,
+    },
+  });
+  let result = {};
+  try { result = await response.json(); } catch { /* response had no JSON */ }
+  if (!response.ok) throw new Error(result.error || `Gallery returned HTTP ${response.status}`);
+  return result;
+}
+
+function mergedDrawings(publicDrawings, browserDrawings) {
+  const byId = new Map();
+  for (const drawing of browserDrawings) byId.set(drawing.id, { ...drawing, localOnly: drawing.localOnly !== false });
+  for (const drawing of publicDrawings) byId.set(drawing.id, { ...drawing, localOnly: false });
+  const drawings = Array.from(byId.values());
+  if ($("#gallerySort").value === "popular") {
+    drawings.sort((a, b) => (Number(b.prints) || 0) - (Number(a.prints) || 0) || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  } else {
+    drawings.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  }
+  return drawings;
+}
+
+function paintDrawingPreview(previewCanvas, strokes) {
+  const previewContext = previewCanvas.getContext("2d");
+  const size = previewCanvas.width;
+  previewContext.setTransform(1, 0, 0, 1, 0, 0);
+  previewContext.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+  previewContext.fillStyle = "#fff";
+  previewContext.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
+  for (const stroke of strokes) drawStrokeOn(previewContext, size, stroke, Math.max(1.5, size / 210));
+}
+
+function galleryDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Saved drawing" : date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+function renderGallery() {
+  const gallery = $("#savedGallery");
+  gallery.replaceChildren();
+  for (const drawing of state.galleryDrawings) {
+    const card = document.createElement("article");
+    card.className = "saved-drawing-card";
+
+    const openButton = document.createElement("button");
+    openButton.type = "button";
+    openButton.className = "saved-card-open";
+    openButton.setAttribute("aria-label", `Open ${drawing.name} by ${drawing.artist}`);
+    const preview = document.createElement("canvas");
+    preview.width = 300;
+    preview.height = 300;
+    paintDrawingPreview(preview, deserializeStrokes(drawing.strokes));
+    const copy = document.createElement("span");
+    copy.className = "saved-card-copy";
+    const title = document.createElement("strong");
+    title.textContent = drawing.name;
+    const artist = document.createElement("span");
+    artist.textContent = `by ${drawing.artist}`;
+    const meta = document.createElement("span");
+    meta.className = "saved-card-meta";
+    const date = document.createElement("span");
+    date.textContent = drawing.localOnly ? "On this browser" : galleryDate(drawing.createdAt);
+    const prints = document.createElement("span");
+    prints.textContent = `${Number(drawing.prints) || 0} print${Number(drawing.prints) === 1 ? "" : "s"}`;
+    meta.append(date, prints);
+    copy.append(title, artist, meta);
+    openButton.append(preview, copy);
+    openButton.addEventListener("click", () => openGalleryDrawing(drawing));
+    card.appendChild(openButton);
+
+    if (state.galleryDeleteMode && state.adminUnlocked) {
+      const deleteButton = document.createElement("button");
+      deleteButton.type = "button";
+      deleteButton.className = "gallery-delete-button";
+      deleteButton.textContent = "Delete";
+      deleteButton.addEventListener("click", () => deleteGalleryDrawing(drawing));
+      card.appendChild(deleteButton);
+    }
+    gallery.appendChild(card);
+  }
+  $("#galleryStatus").classList.toggle("hidden", state.galleryDrawings.length > 0);
+  if (!state.galleryDrawings.length) $("#galleryStatus").textContent = "No drawings have been saved yet. Make the first one!";
+}
+
+async function loadGallery() {
+  const sequence = ++galleryLoadSequence;
+  $("#galleryStatus").classList.remove("hidden");
+  $("#galleryStatus").textContent = "Loading saved drawings…";
+  let publicDrawings = [];
+  let publicError = null;
+  try {
+    const result = await galleryRequest(`/api/drawings?sort=${encodeURIComponent($("#gallerySort").value)}`);
+    publicDrawings = result.drawings || [];
+  } catch (error) {
+    publicError = error;
+    logLine("GALLERY", `public gallery unavailable: ${error.message || error}`);
+  }
+  if (sequence !== galleryLoadSequence) return;
+  state.galleryDrawings = mergedDrawings(publicDrawings, localDrawings());
+  renderGallery();
+  if (publicError && !state.galleryDrawings.length) $("#galleryStatus").textContent = "Public drawings are temporarily unavailable.";
+  else if (publicError) showToast("Showing drawings saved in this browser; the public gallery is offline.", "error");
+}
+
+function updateSavedDrawingBanner() {
+  const drawing = state.galleryDrawing;
+  $("#savedDrawingBanner").classList.toggle("hidden", !drawing);
+  if (!drawing) return;
+  $("#savedDrawingAttribution").textContent = `${drawing.name} by ${drawing.artist}`;
+  const count = Number(drawing.prints) || 0;
+  $("#savedDrawingPrints").textContent = `${count} public print${count === 1 ? "" : "s"}`;
+}
+
+function clearGalleryDrawing() {
+  state.galleryDrawing = null;
+  updateSavedDrawingBanner();
+}
+
+function openGalleryDrawing(drawing) {
+  state.sourceImage = null;
+  squigglePanel.classList.add("hidden");
+  state.galleryDrawing = { ...drawing };
+  state.strokes = deserializeStrokes(drawing.strokes);
+  state.undoStack = [];
+  state.redoStack = [];
+  state.activeStroke = null;
+  $("#retakeButton").classList.add("hidden");
+  updateSavedDrawingBanner();
+  showView("draw");
+  render();
+  updateUi();
+  logLine("GALLERY", `opened ${drawing.id} (${drawing.name} by ${drawing.artist})`);
+}
+
+async function deleteGalleryDrawing(drawing) {
+  if (!state.adminUnlocked || !state.galleryDeleteMode) return;
+  if (!window.confirm(`Delete “${drawing.name}” by ${drawing.artist}?`)) return;
+  try {
+    if (!drawing.localOnly) {
+      await galleryRequest(`/api/drawings/${encodeURIComponent(drawing.id)}`, {
+        method: "DELETE",
+        headers: { "x-admin-password": ADMIN_PASSWORD },
+      });
+    }
+    removeLocalDrawing(drawing.id);
+    showToast(`Deleted ${drawing.name}.`);
+    await loadGallery();
+  } catch (error) {
+    showToast(error.message || "Could not delete that drawing.", "error");
+  }
+}
+
+async function deleteAllGalleryDrawings() {
+  if (!state.adminUnlocked) return;
+  if (!window.confirm("Are you sure you want to permanently delete ALL saved drawings? This cannot be undone.")) return;
+  const button = $("#deleteAllDrawings");
+  button.disabled = true;
+  try {
+    await galleryRequest("/api/drawings", {
+      method: "DELETE",
+      headers: { "x-admin-password": ADMIN_PASSWORD },
+    });
+    writeLocalDrawings([]);
+    state.galleryDrawings = [];
+    renderGallery();
+    showToast("All saved drawings were deleted.");
+  } catch (error) {
+    showToast(error.message || "Could not delete saved drawings.", "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function openSaveDrawingModal() {
+  if (!state.strokes.length || state.sourceImage || state.galleryDrawing) return;
+  $("#drawingName").value = "";
+  $("#drawerName").value = "";
+  $("#savePreviewName").textContent = "Your drawing";
+  $("#savePreviewArtist").textContent = "Your name";
+  paintDrawingPreview($("#saveDrawingPreview"), state.strokes);
+  $("#saveDrawingModal").classList.remove("hidden");
+  $("#drawingName").focus();
+}
+
+function closeSaveDrawingModal() {
+  if ($("#confirmSaveDrawing").classList.contains("saving")) return;
+  $("#saveDrawingModal").classList.add("hidden");
+}
+
+function updateSaveCaption() {
+  $("#savePreviewName").textContent = $("#drawingName").value.trim() || "Your drawing";
+  $("#savePreviewArtist").textContent = $("#drawerName").value.trim() || "Your name";
+}
+
+async function saveDrawing(event) {
+  event.preventDefault();
+  const name = $("#drawingName").value.trim();
+  const artist = $("#drawerName").value.trim();
+  if (!name || !artist) return;
+  const button = $("#confirmSaveDrawing");
+  button.disabled = true;
+  button.classList.add("saving");
+  $(".save-submit-label").textContent = "Saving…";
+  const draft = {
+    id: createDrawingId(),
+    name,
+    artist,
+    strokes: serializeStrokes(state.strokes),
+    createdAt: new Date().toISOString(),
+    prints: 0,
+    localOnly: true,
+  };
+  const savedLocally = upsertLocalDrawing(draft);
+  const animationStarted = performance.now();
+  let published = null;
+  let publishError = null;
+  try {
+    const result = await galleryRequest("/api/drawings", { method: "POST", body: JSON.stringify(draft) });
+    published = { ...result.drawing, localOnly: false };
+    upsertLocalDrawing(published);
+    logLine("GALLERY", `published ${published.id} (${published.name} by ${published.artist})`);
+  } catch (error) {
+    publishError = error;
+    logLine("GALLERY", `public save failed for ${draft.id}: ${error.message || error}`);
+  }
+  const remainingAnimation = 650 - (performance.now() - animationStarted);
+  if (remainingAnimation > 0) await wait(remainingAnimation);
+  button.disabled = false;
+  button.classList.remove("saving");
+  $(".save-submit-label").textContent = "Save publicly";
+  $("#saveDrawingModal").classList.add("hidden");
+  if (published) showToast(`${name} by ${artist} is now public.`);
+  else if (savedLocally) showToast(`Saved in this browser, but publishing failed: ${publishError?.message || "server unavailable"}`, "error");
+  else showToast("The drawing could not be saved.", "error");
+}
+
+async function recordGalleryPrint(sourceDrawing = state.galleryDrawing) {
+  if (!sourceDrawing) return;
+  let drawing = { ...sourceDrawing, prints: (Number(sourceDrawing.prints) || 0) + 1 };
+  upsertLocalDrawing(drawing);
+  if (state.galleryDrawing?.id === drawing.id) {
+    state.galleryDrawing = drawing;
+    updateSavedDrawingBanner();
+  }
+  if (drawing.localOnly) return;
+  try {
+    const result = await galleryRequest(`/api/drawings/${encodeURIComponent(drawing.id)}/print`, { method: "POST" });
+    drawing = { ...result.drawing, localOnly: false };
+    upsertLocalDrawing(drawing);
+    if (state.galleryDrawing?.id === drawing.id) {
+      state.galleryDrawing = drawing;
+      updateSavedDrawingBanner();
+    }
+    logLine("GALLERY", `recorded print for ${drawing.id}`);
+  } catch (error) {
+    logLine("GALLERY", `could not record print for ${drawing.id}: ${error.message || error}`);
+  }
+}
+
+saveDrawingButton.addEventListener("click", openSaveDrawingModal);
+$("#closeSaveDrawing").addEventListener("click", closeSaveDrawingModal);
+$("#cancelSaveDrawing").addEventListener("click", closeSaveDrawingModal);
+$("#saveDrawingForm").addEventListener("submit", saveDrawing);
+$("#drawingName").addEventListener("input", updateSaveCaption);
+$("#drawerName").addEventListener("input", updateSaveCaption);
+$("#saveDrawingModal").addEventListener("click", (event) => {
+  if (event.target === $("#saveDrawingModal")) closeSaveDrawingModal();
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#saveDrawingModal").classList.contains("hidden")) closeSaveDrawingModal();
+});
+$("#gallerySort").addEventListener("change", loadGallery);
+$("#deleteAllDrawings").addEventListener("click", deleteAllGalleryDrawings);
+
 /* ---------- navigation ---------- */
 
 $("#goDraw").addEventListener("click", () => {
   // Freehand mode starts fresh: squiggle strokes have no clear/undo controls.
-  if (state.sourceImage) {
+  if (state.sourceImage || state.galleryDrawing) {
     setSquiggleSource(null);
+    clearGalleryDrawing();
     state.strokes = [];
     state.undoStack = [];
     state.redoStack = [];
     state.activeStroke = null;
   }
+  setDrawingTool("pencil");
   showView("draw");
   updateUi();
 });
 $("#goSelfie").addEventListener("click", () => showView("selfie"));
 $("#goPremade").addEventListener("click", () => showView("premade"));
-$("#backFromDraw").addEventListener("click", () => showView("splash"));
+$("#backFromDraw").addEventListener("click", () => {
+  if (state.galleryDrawing) {
+    clearGalleryDrawing();
+    state.strokes = [];
+    showView("premade");
+    updateUi();
+  } else {
+    showView("splash");
+  }
+});
 $("#backFromSelfie").addEventListener("click", () => showView("splash"));
 $("#backFromPremade").addEventListener("click", () => showView("splash"));
 
@@ -999,9 +1447,13 @@ $("#testButton").addEventListener("click", testConnection);
 const ADMIN_PASSWORD = "meowl";
 
 function lockAdmin() {
+  state.adminUnlocked = false;
+  state.galleryDeleteMode = false;
+  $("#galleryDeleteMode").checked = false;
   $("#adminPassword").value = "";
   $("#adminLock").classList.remove("hidden");
   $("#adminContent").classList.add("hidden");
+  renderGallery();
 }
 
 adminButton.addEventListener("click", () => {
@@ -1009,8 +1461,13 @@ adminButton.addEventListener("click", () => {
   adminPanel.classList.toggle("hidden", !open);
   adminPanel.setAttribute("aria-hidden", String(!open));
   adminButton.setAttribute("aria-expanded", String(open));
-  lockAdmin(); // every open starts locked; closing forgets the unlock
-  if (open) $("#adminPassword").focus();
+  // Every open starts locked. Once an admin explicitly enables gallery delete
+  // mode, closing the panel leaves those buttons visible for gallery cleanup;
+  // opening Admin again resets and re-locks the controls.
+  if (open) {
+    lockAdmin();
+    $("#adminPassword").focus();
+  }
 });
 
 function unlockAdmin() {
@@ -1019,6 +1476,7 @@ function unlockAdmin() {
     showToast("Wrong password.", "error");
     return;
   }
+  state.adminUnlocked = true;
   $("#adminLock").classList.add("hidden");
   $("#adminContent").classList.remove("hidden");
 }
@@ -1026,6 +1484,11 @@ function unlockAdmin() {
 $("#adminUnlock").addEventListener("click", unlockAdmin);
 $("#adminPassword").addEventListener("keydown", (event) => {
   if (event.key === "Enter") unlockAdmin();
+});
+
+$("#galleryDeleteMode").addEventListener("change", () => {
+  state.galleryDeleteMode = state.adminUnlocked && $("#galleryDeleteMode").checked;
+  renderGallery();
 });
 
 /* ---------- logs panel ---------- */
