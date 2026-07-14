@@ -18,6 +18,7 @@ const state = {
   sourceImage: null, // ImageData driving the squiggle sliders
   previewGcode: "",
   toastTimer: null,
+  sendInProgress: false,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -278,7 +279,7 @@ function generateGcode() {
 const logBuffer = [];
 
 function logLine(level, ...parts) {
-  const time = new Date().toTimeString().slice(0, 8);
+  const time = new Date().toISOString().slice(11, 23);
   const text = parts.map((part) => (typeof part === "string" ? part : JSON.stringify(part))).join(" ");
   logBuffer.push(`[${time}] ${level.padEnd(6)} ${text}`);
   if (logBuffer.length > 500) logBuffer.shift();
@@ -315,6 +316,29 @@ function setMachineStatus(message, mode = "") {
 
 /* ---------- Duet upload ---------- */
 
+const duetTransportModes = new Map();
+let duetRequestSequence = 0;
+
+function requestDescription(url) {
+  const safeUrl = new URL(url, window.location.href);
+  if (safeUrl.searchParams.has("password")) safeUrl.searchParams.set("password", "[redacted]");
+  if (safeUrl.searchParams.has("gcode")) {
+    const gcode = safeUrl.searchParams.get("gcode") || "";
+    safeUrl.searchParams.set("gcode", `[${gcode.length} chars]`);
+  }
+  return `${safeUrl.origin}${safeUrl.pathname}${safeUrl.search}`;
+}
+
+function isSameOrigin(target) {
+  return window.location.protocol !== "file:" && target.origin === window.location.origin;
+}
+
+async function readDuetResponse(response) {
+  const text = await response.text();
+  if (!text) return {};
+  try { return JSON.parse(text); } catch { return text; }
+}
+
 function baseUrlFromEndpoint() {
   let input = $("#duetEndpoint").value.trim().replace(/\/+$/, "");
   if (!input) throw new Error("Enter your Duet board address first.");
@@ -338,46 +362,188 @@ function autoFileName() {
 
 async function requestDuet(url, options = {}) {
   const target = new URL(url, window.location.href);
-  const sameOrigin = window.location.protocol !== "file:" && target.origin === window.location.origin;
+  const method = (options.method || "GET").toUpperCase();
+  const sameOrigin = isSameOrigin(target);
+  const requestId = ++duetRequestSequence;
+  const idempotent = options.idempotent ?? method === "GET";
+  const maxAttempts = options.maxAttempts || (idempotent ? 3 : 1);
+  const fetchOptions = { ...options };
+  delete fetchOptions.maxAttempts;
+  delete fetchOptions.idempotent;
 
-  // The Duet keeps few HTTP sockets and drops idle keep-alive connections,
-  // so a request reusing the previous click's connection gets a TCP reset
-  // (Firefox: NS_ERROR_NET_RESET) and browsers never retry a failed POST
-  // themselves. Retrying opens a fresh connection; resending the same
-  // upload or command is harmless.
-  let response;
-  logLine("NET", `${options.method || "GET"} ${url}`);
+  // Probe CORS with an idempotent GET before any upload. When M586 permits
+  // this page's origin we can read and validate Duet responses. A direct
+  // file:// page usually falls back to an opaque request instead.
+  let mode = sameOrigin ? "same-origin" : duetTransportModes.get(target.origin);
+  let probingCors = !mode && idempotent;
+  if (!mode) mode = probingCors ? "cors" : "no-cors";
+
   for (let attempt = 1; ; attempt += 1) {
+    const startedAt = performance.now();
+    logLine("NET", `#${requestId} ${method} ${requestDescription(target)} mode=${mode} attempt=${attempt}/${maxAttempts}`);
     try {
-      // A direct file:// page is necessarily cross-origin to the Duet. `no-cors`
-      // sends exactly one request with the raw POST body, avoiding a failed CORS
-      // attempt followed by a duplicate upload or duplicate M32 start command.
-      response = await fetch(url, {
-        ...options,
-        ...(sameOrigin ? {} : { mode: "no-cors" }),
-        credentials: "include",
+      const response = await fetch(target.href, {
+        ...fetchOptions,
+        mode,
+        credentials: sameOrigin ? "same-origin" : "omit",
+        cache: "no-store",
       });
-      break;
+      const elapsed = Math.round(performance.now() - startedAt);
+      if (!sameOrigin) duetTransportModes.set(target.origin, mode);
+      probingCors = false;
+      if (response.type === "opaque") {
+        logLine("NET", `#${requestId} dispatched; opaque response after ${elapsed}ms`);
+        return { opaque: true };
+      }
+      logLine("NET", `#${requestId} HTTP ${response.status} after ${elapsed}ms`);
+      if (!response.ok) throw new Error(`Duet returned HTTP ${response.status}`);
+      return await readDuetResponse(response);
     } catch (error) {
-      logLine("NET", `attempt ${attempt} failed: ${error.message || error}`);
-      if (attempt >= 3) throw new Error("Could not reach the board — the connection keeps resetting. Try again.");
-      await wait(300 * attempt);
+      const elapsed = Math.round(performance.now() - startedAt);
+      logLine("NET", `#${requestId} failed after ${elapsed}ms: ${error.name || "Error"}: ${error.message || error}`);
+
+      // A CORS failure and a network failure are both exposed as TypeError.
+      // Falling back is safe here because probes are GET-only. POST and M32
+      // are never speculatively repeated by this helper.
+      if (!sameOrigin && probingCors && mode === "cors") {
+        probingCors = false;
+        mode = "no-cors";
+        duetTransportModes.set(target.origin, mode);
+        logLine("NET", `#${requestId} readable CORS unavailable; switching this board to opaque transport`);
+        continue;
+      }
+      if (attempt >= maxAttempts) throw error;
+      const backoffMs = 350 * attempt;
+      logLine("NET", `#${requestId} retrying idempotent request in ${backoffMs}ms`);
+      await wait(backoffMs);
     }
   }
-  if (!sameOrigin) { logLine("NET", "dispatched (opaque cross-origin response)"); return { opaque: true }; }
-  logLine("NET", `HTTP ${response.status}`);
-  if (!response.ok) throw new Error(`Duet returned HTTP ${response.status}`);
-  const contentType = response.headers.get("content-type") || "";
-  return contentType.includes("application/json") ? response.json() : response.text();
 }
 
-async function connectIfPassworded(baseUrl) {
+async function connectToDuet(baseUrl) {
   const password = $("#duetPassword").value;
-  if (!password) return;
   const url = new URL(`${baseUrl}/rr_connect`);
-  url.searchParams.set("password", password);
+  if (password) url.searchParams.set("password", password);
+  logLine("NET", "warming Duet session before upload");
   const result = await requestDuet(url, { method: "GET" });
-  if (!result.opaque && result.err !== 0) throw new Error("Duet rejected that password.");
+  if (!result.opaque && Number(result.err) !== 0) throw new Error("Duet rejected that password.");
+  return result;
+}
+
+let crc32Table;
+
+function crc32(bytes) {
+  if (!crc32Table) {
+    crc32Table = Array.from({ length: 256 }, (_, value) => {
+      let crc = value;
+      for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ ((crc & 1) ? 0xEDB88320 : 0);
+      return crc >>> 0;
+    });
+  }
+  let crc = 0xFFFFFFFF;
+  for (const byte of bytes) crc = (crc >>> 8) ^ crc32Table[(crc ^ byte) & 0xFF];
+  return ((crc ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, "0");
+}
+
+function gcodeUploadPayload(gcode) {
+  const bytes = new TextEncoder().encode(gcode);
+  return {
+    body: new Blob([bytes], { type: "text/plain" }),
+    byteLength: bytes.byteLength,
+    crc32: crc32(bytes),
+  };
+}
+
+async function verifyUploadedFile(baseUrl, filename, expectedBytes, jobId, options = {}) {
+  const attempts = options.attempts || 16;
+  // Opaque responses cannot expose file size. Use a conservative, size-aware
+  // settle window in addition to the serialized firmware request barriers.
+  const opaqueSettleMs = options.opaqueSettleMs
+    ?? Math.min(12000, 1500 + Math.ceil(expectedBytes / 100000) * 500);
+  const statusUrl = new URL(`${baseUrl}/rr_upload`);
+  statusUrl.searchParams.set("_", Date.now());
+  const fileInfoUrl = new URL(`${baseUrl}/rr_fileinfo`);
+  fileInfoUrl.searchParams.set("name", `0:/gcodes/${filename}`);
+  fileInfoUrl.searchParams.set("_", Date.now());
+
+  // GET /rr_upload is the firmware's documented last-upload result. Besides
+  // returning that result, it acts as a request barrier after the POST.
+  const uploadStatus = await requestDuet(statusUrl, { method: "GET" });
+  if (!uploadStatus.opaque && uploadStatus.err !== undefined && Number(uploadStatus.err) !== 0) {
+    throw new Error("Duet reported that the upload did not finish successfully.");
+  }
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    fileInfoUrl.searchParams.set("_", `${Date.now()}-${attempt}`);
+    const info = await requestDuet(fileInfoUrl, { method: "GET" });
+    if (info.opaque) {
+      // We cannot inspect cross-origin JSON without M586 CORS permission. The
+      // POST, upload-status GET, and file-info GET are deliberately serialized,
+      // then given a final SD-card settle window before M32 is dispatched.
+      logLine("UPLOAD", `${jobId} verification response is opaque; waiting ${opaqueSettleMs}ms before start`);
+      await wait(opaqueSettleMs);
+      fileInfoUrl.searchParams.set("_", `${Date.now()}-barrier`);
+      await requestDuet(fileInfoUrl, { method: "GET" });
+      logLine("UPLOAD", `${jobId} opaque upload barrier completed`);
+      return { confirmed: false, opaque: true };
+    }
+
+    const actualBytes = Number(info.size);
+    logLine("UPLOAD", `${jobId} verify ${attempt}/${attempts}: err=${info.err} size=${Number.isFinite(actualBytes) ? actualBytes : "unknown"}/${expectedBytes}`);
+    if (Number(info.err) === 0 && actualBytes === expectedBytes) {
+      logLine("UPLOAD", `${jobId} upload confirmed by rr_fileinfo`);
+      return { confirmed: true, opaque: false };
+    }
+    if (attempt < attempts) await wait(250);
+  }
+  throw new Error(`Upload did not verify at ${expectedBytes} bytes; the job was not started.`);
+}
+
+async function uploadGcode(baseUrl, filename, gcode, jobId) {
+  const payload = gcodeUploadPayload(gcode);
+  const uploadUrl = new URL(`${baseUrl}/rr_upload`);
+  uploadUrl.searchParams.set("name", `0:/gcodes/${filename}`);
+  uploadUrl.searchParams.set("time", new Date().toISOString().slice(0, 19));
+  uploadUrl.searchParams.set("crc32", payload.crc32);
+  logLine("UPLOAD", `${jobId} prepared ${payload.byteLength} bytes crc32=${payload.crc32}`);
+
+  // One recovery attempt handles a stale Firefox keep-alive connection. It
+  // uses the same unique filename and CRC, so a complete first attempt is
+  // replaced with identical bytes and a partial attempt is repaired.
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const startedAt = performance.now();
+    try {
+      logLine("UPLOAD", `${jobId} POST attempt ${attempt}/2 started`);
+      const result = await requestDuet(uploadUrl, { method: "POST", body: payload.body, maxAttempts: 1 });
+      const elapsed = Math.round(performance.now() - startedAt);
+      logLine("UPLOAD", `${jobId} POST attempt ${attempt}/2 completed after ${elapsed}ms (${result.opaque ? "opaque" : "readable"} response)`);
+      if (!result.opaque && result.err !== undefined && Number(result.err) !== 0) {
+        throw new Error("Duet reported an upload error (the CRC or file write failed).");
+      }
+      setMachineStatus("Finalizing upload…", "is-busy");
+      const verification = await verifyUploadedFile(baseUrl, filename, payload.byteLength, jobId);
+      return { ...verification, byteLength: payload.byteLength, crc32: payload.crc32 };
+    } catch (error) {
+      logLine("UPLOAD", `${jobId} POST attempt ${attempt}/2 failed: ${error.name || "Error"}: ${error.message || error}`);
+      if (attempt >= 2) {
+        if (error.name === "TypeError") throw new Error("The board reset the upload connection twice. The job was not started; check the board network and try again.");
+        throw error;
+      }
+      setMachineStatus("Recovering upload…", "is-busy");
+      await wait(700);
+      try {
+        const recovered = await verifyUploadedFile(baseUrl, filename, payload.byteLength, jobId, { attempts: 3, opaqueSettleMs: 500 });
+        if (recovered.confirmed) {
+          logLine("UPLOAD", `${jobId} first POST succeeded despite its lost response`);
+          return { ...recovered, byteLength: payload.byteLength, crc32: payload.crc32 };
+        }
+      } catch (verificationError) {
+        logLine("UPLOAD", `${jobId} recovery check did not confirm the file: ${verificationError.message || verificationError}`);
+      }
+      logLine("UPLOAD", `${jobId} retrying the same filename and CRC after connection recovery`);
+    }
+  }
+  throw new Error("Upload failed.");
 }
 
 async function testConnection() {
@@ -387,7 +553,7 @@ async function testConnection() {
   button.disabled = true;
   setMachineStatus("Checking…", "is-busy");
   try {
-    await connectIfPassworded(baseUrl);
+    await connectToDuet(baseUrl);
     const result = await requestDuet(`${baseUrl}/rr_upload`, { method: "GET" });
     setMachineStatus(result.opaque ? "Request dispatched" : "Duet reachable", result.opaque ? "" : "is-connected");
     showToast(result.opaque ? "Request sent to Duet. A direct page cannot read the board's CORS response." : "Duet is reachable.");
@@ -399,23 +565,25 @@ async function testConnection() {
 
 async function sendToPlotter() {
   if (!state.strokes.length) return;
+  if (state.sendInProgress) {
+    logLine("JOB", "ignored duplicate Draw click while a job is in progress");
+    return;
+  }
   let baseUrl;
   try { baseUrl = baseUrlFromEndpoint(); } catch (error) { showToast(error.message, "error"); return; }
   const filename = autoFileName();
   const gcode = generateGcode();
-  logLine("JOB", `${filename}: ${gcode.split("\n").length} lines, ${state.strokes.length} strokes, ${Math.round(gcode.length / 1024)} KB`);
-  const uploadUrl = new URL(`${baseUrl}/rr_upload`);
-  uploadUrl.searchParams.set("name", `0:/gcodes/${filename}`);
-  uploadUrl.searchParams.set("time", new Date().toISOString().slice(0, 19));
+  const jobId = filename.replace(/\.gcode$/, "");
+  logLine("JOB", `${jobId} queued: ${gcode.split("\n").length} lines, ${state.strokes.length} strokes, ${Math.round(gcode.length / 1024)} KB, start=${$("#startAfterUpload").checked}`);
 
+  state.sendInProgress = true;
   drawButton.disabled = true;
   drawButton.querySelector(".draw-button-word").textContent = "Sending…";
   setMachineStatus("Uploading job…", "is-busy");
   try {
-    await connectIfPassworded(baseUrl);
+    await connectToDuet(baseUrl);
     // rr_upload expects the raw G-code in the POST body — not multipart form data.
-    const uploadResult = await requestDuet(uploadUrl, { method: "POST", body: gcode });
-    if (!uploadResult.opaque && uploadResult.err !== undefined && uploadResult.err !== 0) throw new Error("Duet reported an upload error.");
+    const upload = await uploadGcode(baseUrl, filename, gcode, jobId);
 
     if ($("#startAfterUpload").checked) {
       setMachineStatus("Starting job…", "is-busy");
@@ -425,18 +593,31 @@ async function sendToPlotter() {
       // makes it look for a file literally named `P"…"`.
       const runUrl = new URL(`${baseUrl}/rr_gcode`);
       runUrl.searchParams.set("gcode", `M32 "0:/gcodes/${filename}"`);
-      const runResult = await requestDuet(runUrl, { method: "GET" });
+      logLine("JOB", `${jobId} dispatching M32 after upload ${upload.confirmed ? "confirmation" : "barrier"}`);
+      // M32 is intentionally sent once. Retrying after a reset could restart an
+      // already-running plot; the warm-up and upload barriers avoid the stale
+      // connection that used to make Firefox lose this request.
+      let runResult;
+      try {
+        runResult = await requestDuet(runUrl, { method: "GET", idempotent: false, maxAttempts: 1 });
+      } catch (error) {
+        logLine("JOB", `${jobId} M32 response lost: ${error.name || "Error"}: ${error.message || error}`);
+        throw new Error("The board's start response was lost. Do not click Draw again until you check Duet Web Control; the job may already be running.");
+      }
       if (!runResult.opaque && runResult.err && runResult.err !== 0) throw new Error("Duet could not start the uploaded job.");
+      logLine("JOB", `${jobId} M32 ${runResult.opaque ? "dispatched with opaque response" : "accepted"}`);
       setMachineStatus("Job started", "is-connected");
-      showToast(uploadResult.opaque ? `Sent ${filename}; start command dispatched.` : `${filename} uploaded and started.`);
+      showToast(upload.opaque ? `${filename} uploaded; start command dispatched.` : `${filename} verified and started.`);
     } else {
       setMachineStatus("Job uploaded", "is-connected");
-      showToast(uploadResult.opaque ? `Sent ${filename} to the Duet.` : `${filename} uploaded to 0:/gcodes/.`);
+      showToast(upload.opaque ? `${filename} uploaded after completion barrier.` : `${filename} verified in 0:/gcodes/.`);
     }
   } catch (error) {
+    logLine("JOB", `${jobId} failed: ${error.name || "Error"}: ${error.message || error}`);
     setMachineStatus("Send failed");
     showToast(error.message || "Could not send the drawing to the Duet.", "error");
   } finally {
+    state.sendInProgress = false;
     drawButton.querySelector(".draw-button-word").textContent = "🖨️ Draw it!";
     drawButton.disabled = state.strokes.length === 0;
   }
@@ -941,4 +1122,4 @@ window.addEventListener("resize", resizeCanvas);
 showView("splash");
 resizeCanvas();
 updateUi();
-logLine("APP", "Small Plotter started");
+logLine("APP", `Small Plotter started (${navigator.userAgent}; page=${window.location.protocol})`);

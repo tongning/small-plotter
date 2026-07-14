@@ -36,6 +36,10 @@ G28
 M84
 ```
 
-`rr_upload` receives a raw POST body, not multipart form data. When opened directly as a `file://` page, browser CORS rules prevent reading most Duet responses. The app therefore dispatches each cross-origin request once using `no-cors`; the upload and start request are still sent, while UI status truthfully reports that the response cannot be confirmed. Use Duet Web Control to monitor or stop the running job.
+`rr_upload` receives a raw POST body, not multipart form data. Uploads include a CRC32, wait for the firmware's upload-status response, and verify the saved byte count with `rr_fileinfo` before `M32` is sent. The app warms the Duet HTTP session before each upload to avoid stale keep-alive resets seen in Firefox. Upload POSTs use one controlled recovery attempt with the same filename and CRC; the start command is never retried because doing so could restart a running plot.
+
+For full upload confirmation, serve this page over HTTP and allow its origin in RepRapFirmware with `M586`. When opened directly as a `file://` page without CORS permission, browser security makes Duet responses opaque. In that mode the app serializes the upload-status and file-info requests and waits for an SD-card completion barrier before starting, but it cannot display the returned JSON. Use Duet Web Control to monitor or stop the running job.
+
+The admin-locked log panel records request IDs, browser information, transport mode, timings, upload byte counts and CRC, verification results, retries, and the exact point at which `M32` is dispatched. Passwords and G-code query contents are redacted.
 
 Before running a new plot, make sure the plotted area, pen settings, homing configuration, and feed rates are safe for the specific machine.
