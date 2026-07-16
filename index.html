@@ -43,7 +43,7 @@
           <button class="test-button" id="testButton" type="button">Test</button>
         </div>
         <label for="duetEndpoint">Board address</label>
-        <input id="duetEndpoint" class="text-input mono-input" type="url" inputmode="url" placeholder="http://192.168.1.42" autocomplete="url" spellcheck="false" />
+        <input id="duetEndpoint" class="text-input mono-input" type="url" inputmode="url" value="http://miniplotter.local" placeholder="http://miniplotter.local" autocomplete="url" spellcheck="false" />
         <label for="duetPassword">Password <span>(optional)</span></label>
         <input id="duetPassword" class="text-input" type="password" placeholder="Only if your Duet requires one" autocomplete="current-password" />
         <p class="connection-note">Upload destination: <code>0:/gcodes/small-plotter.gcode</code> · each job replaces the previous file</p>
@@ -55,8 +55,8 @@
           <button class="test-button" id="drawingAreaReset" type="button">Reset</button>
         </div>
         <div class="dimension-inputs">
-          <label>Width<input id="workWidth" class="number-input" type="number" min="1" max="1000" value="120" step="1" /><span>mm</span></label>
-          <label>Height<input id="workHeight" class="number-input" type="number" min="1" max="1000" value="120" step="1" /><span>mm</span></label>
+          <label>Width<input id="workWidth" class="number-input" type="number" min="1" max="1000" value="118" step="1" /><span>mm</span></label>
+          <label>Height<input id="workHeight" class="number-input" type="number" min="1" max="1000" value="118" step="1" /><span>mm</span></label>
         </div>
         <label for="drawFeed">Drawing speed <output id="drawFeedValue">18000 mm/min</output></label>
         <input id="drawFeed" class="range-input" type="range" min="1000" max="24000" value="18000" step="500" />

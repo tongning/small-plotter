@@ -10,6 +10,11 @@ const SOURCE_SIZE = 480; // px; square raster used for selfie squiggling
 const ERASER_RADIUS = 0.025; // normalized canvas radius (about 12px on a 480px canvas)
 const PLOT_FILENAME = "small-plotter.gcode";
 const SAVED_DRAWINGS_KEY = "smallPlotter.savedDrawings.v1";
+const APP_SETTINGS_KEY = "smallPlotter.settings.v1";
+const PERSISTED_SETTING_IDS = [
+  "duetEndpoint", "workWidth", "workHeight", "drawFeed", "travelFeed",
+  "startAfterUpload", "gallerySort",
+];
 
 const state = {
   strokes: [],
@@ -54,6 +59,30 @@ const snapButton = $("#snapButton");
 const saveDrawingButton = $("#saveDrawingButton");
 const toast = $("#toast");
 
+function restoreAppSettings() {
+  let stored;
+  try { stored = JSON.parse(localStorage.getItem(APP_SETTINGS_KEY)); } catch { return; }
+  if (!stored || typeof stored !== "object") return;
+  for (const id of PERSISTED_SETTING_IDS) {
+    const input = document.getElementById(id);
+    if (!input || !(id in stored)) continue;
+    if (input.type === "checkbox") input.checked = Boolean(stored[id]);
+    else input.value = String(stored[id]);
+  }
+}
+
+function saveAppSettings() {
+  const settings = {};
+  for (const id of PERSISTED_SETTING_IDS) {
+    const input = document.getElementById(id);
+    if (input) settings[id] = input.type === "checkbox" ? input.checked : input.value;
+  }
+  try { localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(settings)); }
+  catch (error) { logLine("APP", `could not save settings: ${error.message || error}`); }
+}
+
+restoreAppSettings();
+
 function safeNumber(value, fallback, minimum = 0) {
   const number = Number(value);
   return Number.isFinite(number) && number >= minimum ? number : fallback;
@@ -61,8 +90,8 @@ function safeNumber(value, fallback, minimum = 0) {
 
 function dimensions() {
   return {
-    width: safeNumber($("#workWidth").value, 120, 1),
-    height: safeNumber($("#workHeight").value, 120, 1),
+    width: safeNumber($("#workWidth").value, 118, 1),
+    height: safeNumber($("#workHeight").value, 118, 1),
   };
 }
 
@@ -187,7 +216,10 @@ function showView(name) {
   if (name === "selfie") startCamera();
   else stopCamera();
   if (name === "draw") resizeCanvas();
-  if (name === "premade") loadGallery();
+  if (name === "premade") {
+    loadPremades();
+    loadGallery();
+  }
 }
 
 /* ---------- drawing canvas ---------- */
@@ -1193,27 +1225,56 @@ function parsePremadeGcode(gcode) {
   let activeStroke = null;
   let x = null;
   let y = null;
+  const usesServoPenControl = /^\s*M280\b/im.test(gcode);
+  let penDown = false;
+
+  function finishStroke() {
+    if (activeStroke?.length > 1) rawStrokes.push(activeStroke);
+    activeStroke = null;
+  }
 
   for (const line of gcode.split(/\r?\n/)) {
+    const servoMatch = line.match(/^\s*M280\b.*?\bS(-?(?:\d+\.?\d*|\.\d+))/i);
+    if (usesServoPenControl && servoMatch) {
+      const nextPenDown = Number(servoMatch[1]) >= 100;
+      if (penDown && !nextPenDown) finishStroke();
+      penDown = nextPenDown;
+      if (penDown && Number.isFinite(x) && Number.isFinite(y)) activeStroke = [{ x, y }];
+      continue;
+    }
+
     const command = line.match(/^\s*(G0|G1)\b/i)?.[1]?.toUpperCase();
     if (!command) continue;
-    const xMatch = line.match(/\bX(-?(?:\d+\.?\d*|\.\d+))/i);
-    const yMatch = line.match(/\bY(-?(?:\d+\.?\d*|\.\d+))/i);
+    // G-code permits adjacent addresses, e.g. `G1 X5.88Y10.88F10000`.
+    // Do not require a word boundary before Y: the preceding X value ends in
+    // a digit, which is also a word character.
+    const xMatch = line.match(/X(-?(?:\d+\.?\d*|\.\d+))/i);
+    const yMatch = line.match(/Y(-?(?:\d+\.?\d*|\.\d+))/i);
     if (xMatch) x = Number(xMatch[1]);
     if (yMatch) y = Number(yMatch[1]);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
     const point = { x, y };
 
+    if (usesServoPenControl) {
+      if (!penDown) continue;
+      if (!activeStroke) activeStroke = [point];
+      else {
+        const previous = activeStroke[activeStroke.length - 1];
+        if (previous.x !== point.x || previous.y !== point.y) activeStroke.push(point);
+      }
+      continue;
+    }
+
     if (command === "G0") {
-      if (activeStroke?.length > 1) rawStrokes.push(activeStroke);
+      finishStroke();
       activeStroke = [point];
     } else if (activeStroke) {
       const previous = activeStroke[activeStroke.length - 1];
       if (previous.x !== point.x || previous.y !== point.y) activeStroke.push(point);
     }
   }
-  if (activeStroke?.length > 1) rawStrokes.push(activeStroke);
-  if (!rawStrokes.length) throw new Error("The Roblox G-code does not contain any drawable paths.");
+  finishStroke();
+  if (!rawStrokes.length) throw new Error("This G-code does not contain any drawable paths.");
 
   const points = rawStrokes.flat();
   const minX = Math.min(...points.map((point) => point.x));
@@ -1223,7 +1284,7 @@ function parsePremadeGcode(gcode) {
   const width = maxX - minX;
   const height = maxY - minY;
   const span = Math.max(width, height);
-  if (!Number.isFinite(span) || span <= 0) throw new Error("The Roblox G-code has invalid coordinates.");
+  if (!Number.isFinite(span) || span <= 0) throw new Error("This G-code has invalid coordinates.");
   const offsetX = (span - width) / 2;
   const offsetY = (span - height) / 2;
 
@@ -1238,17 +1299,17 @@ function parsePremadeGcode(gcode) {
   });
 }
 
-async function openRobloxPremade(button) {
+async function openPremade(drawing, button) {
   button.disabled = true;
-  logLine("PREMADE", "loading Roblox preview paths from assets/roblox.gcode");
+  logLine("PREMADE", `loading ${drawing.name} preview paths from ${drawing.gcode}`);
   try {
-    const response = await fetch("assets/roblox.gcode", { cache: "no-store" });
-    if (!response.ok) throw new Error(`Roblox G-code returned HTTP ${response.status}`);
+    const response = await fetch(drawing.gcode, { cache: "no-store" });
+    if (!response.ok) throw new Error(`${drawing.name} G-code returned HTTP ${response.status}`);
     const gcode = await response.text();
     const strokes = parsePremadeGcode(gcode);
     setSquiggleSource(null);
     clearGalleryDrawing();
-    state.premadeSource = "roblox";
+    state.premadeSource = drawing.name;
     state.strokes = strokes;
     state.undoStack = [];
     state.redoStack = [];
@@ -1257,26 +1318,58 @@ async function openRobloxPremade(button) {
     showView("draw");
     render();
     updateUi();
-    logLine("PREMADE", `Roblox loaded: ${strokes.length} G-code paths, ${strokes.reduce((sum, stroke) => sum + stroke.length, 0)} points`);
+    logLine("PREMADE", `${drawing.name} loaded: ${strokes.length} G-code paths, ${strokes.reduce((sum, stroke) => sum + stroke.length, 0)} points`);
   } catch (error) {
-    logLine("PREMADE", `Roblox load failed: ${error.message || error}`);
-    showToast(error.message || "Could not load the Roblox drawing.", "error");
+    logLine("PREMADE", `${drawing.name} load failed: ${error.message || error}`);
+    showToast(error.message || `Could not load ${drawing.name}.`, "error");
   } finally {
     button.disabled = false;
   }
 }
 
-const robloxButton = document.createElement("button");
-robloxButton.type = "button";
-robloxButton.className = "premade-card premade-image-card";
-robloxButton.setAttribute("aria-label", "Open Roblox premade drawing");
-const robloxPreview = document.createElement("img");
-robloxPreview.src = "assets/roblox.jpeg";
-robloxPreview.alt = "";
-robloxPreview.loading = "lazy";
-robloxButton.appendChild(robloxPreview);
-robloxButton.addEventListener("click", () => openRobloxPremade(robloxButton));
-$("#premadeGrid").appendChild(robloxButton);
+let premadesLoaded = false;
+let premadesLoading = null;
+
+function renderPremades(drawings) {
+  const grid = $("#premadeGrid");
+  grid.replaceChildren();
+  for (const drawing of drawings) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "premade-card premade-image-card";
+    button.setAttribute("aria-label", `Open ${drawing.name} premade drawing`);
+    if (drawing.thumbnail) {
+      const preview = document.createElement("img");
+      preview.src = drawing.thumbnail;
+      preview.alt = "";
+      preview.loading = "lazy";
+      button.appendChild(preview);
+    } else {
+      button.classList.add("premade-missing-thumbnail");
+      button.textContent = drawing.name;
+    }
+    button.addEventListener("click", () => openPremade(drawing, button));
+    grid.appendChild(button);
+  }
+}
+
+async function loadPremades() {
+  if (premadesLoaded) return;
+  if (premadesLoading) return premadesLoading;
+  premadesLoading = (async () => {
+    try {
+      const result = await galleryRequest("/api/premades");
+      renderPremades(Array.isArray(result.drawings) ? result.drawings : []);
+      premadesLoaded = true;
+    } catch (error) {
+      logLine("PREMADE", `could not load asset list: ${error.message || error}`);
+      showToast("Built-in pictures are temporarily unavailable.", "error");
+    } finally {
+      premadesLoading = null;
+    }
+  })();
+  return premadesLoading;
+}
 
 /* ---------- saved drawings gallery ---------- */
 
@@ -1769,12 +1862,13 @@ $("#logsPassword").addEventListener("keydown", (event) => {
 
 /* ---------- drawing area defaults ---------- */
 
-const DRAWING_AREA_DEFAULTS = [["#workWidth", 120], ["#workHeight", 120], ["#drawFeed", 18000], ["#travelFeed", 30000]];
+const DRAWING_AREA_DEFAULTS = [["#workWidth", 118], ["#workHeight", 118], ["#drawFeed", 18000], ["#travelFeed", 30000]];
 
 $("#drawingAreaReset").addEventListener("click", () => {
   for (const [selector, value] of DRAWING_AREA_DEFAULTS) $(selector).value = value;
   $("#drawFeedValue").textContent = `${feeds().draw} mm/min`;
   $("#travelFeedValue").textContent = `${feeds().travel} mm/min`;
+  saveAppSettings();
   updateUi();
   logLine("APP", "drawing area settings reset to defaults");
 });
@@ -1821,6 +1915,11 @@ for (const input of [$("#workWidth"), $("#workHeight"), $("#drawFeed"), $("#trav
     $("#travelFeedValue").textContent = `${feeds().travel} mm/min`;
     updateUi();
   });
+}
+
+for (const id of PERSISTED_SETTING_IDS) {
+  const input = document.getElementById(id);
+  input.addEventListener(input.type === "checkbox" || input.tagName === "SELECT" ? "change" : "input", saveAppSettings);
 }
 
 window.addEventListener("resize", resizeCanvas);

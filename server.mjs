@@ -1,10 +1,11 @@
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
+const ASSETS_DIR = join(ROOT, "assets");
 const DATA_DIR = join(ROOT, ".data");
 const STORE_FILE = join(DATA_DIR, "drawings.json");
 const STORE_TEMP = join(DATA_DIR, "drawings.tmp.json");
@@ -135,6 +136,38 @@ function requireAdmin(request) {
 }
 
 async function handleApi(request, response, url) {
+  if (request.method === "GET" && url.pathname === "/api/premades") {
+    const entries = await readdir(ASSETS_DIR, { withFileTypes: true });
+    const files = entries.filter((entry) => entry.isFile()).map((entry) => entry.name);
+    const imageByStem = new Map();
+    const imageExtensions = [".png", ".jpg", ".jpeg"];
+
+    for (const extension of imageExtensions) {
+      for (const file of files) {
+        if (extname(file).toLowerCase() !== extension) continue;
+        const stem = file.slice(0, -extension.length).toLowerCase();
+        if (!imageByStem.has(stem)) imageByStem.set(stem, file);
+      }
+    }
+
+    const drawingsByStem = new Map();
+    for (const file of files) {
+      if (extname(file).toLowerCase() !== ".gcode") continue;
+      const name = file.slice(0, -extname(file).length);
+      const key = name.toLowerCase();
+      if (!drawingsByStem.has(key)) drawingsByStem.set(key, { name, file });
+    }
+
+    const drawings = Array.from(drawingsByStem.entries())
+      .sort(([, a], [, b]) => a.name.localeCompare(b.name))
+      .map(([stem, drawing]) => ({
+        name: drawing.name,
+        gcode: `assets/${encodeURIComponent(drawing.file)}`,
+        thumbnail: imageByStem.has(stem) ? `assets/${encodeURIComponent(imageByStem.get(stem))}` : null,
+      }));
+    return sendJson(response, 200, { drawings });
+  }
+
   if (request.method === "GET" && url.pathname === "/api/drawings") {
     const store = await loadStore();
     const drawings = store.drawings.slice();
