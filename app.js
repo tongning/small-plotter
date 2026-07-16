@@ -6,9 +6,8 @@ const JOB_START = ["M280 P0 S95", "G4 P60", "G28 ; home axes with the pen lifted
 const JOB_END = ["M280 P0 S50", "G4 P40", "G28", "M84"];
 
 const INK = "#4a6cf7";
-const SOURCE_SIZE = 480; // px; square raster used for selfie / premade squiggling
+const SOURCE_SIZE = 480; // px; square raster used for selfie squiggling
 const ERASER_RADIUS = 0.025; // normalized canvas radius (about 12px on a 480px canvas)
-const PREMADE = ["😀", "🐱", "⭐", "❤️", "🌷", "🚀"];
 const PLOT_FILENAME = "small-plotter.gcode";
 const SAVED_DRAWINGS_KEY = "smallPlotter.savedDrawings.v1";
 
@@ -1188,29 +1187,6 @@ snapButton.addEventListener("click", takeSelfie);
 $("#retakeButton").addEventListener("click", () => showView("selfie"));
 
 /* ---------- premade pictures ---------- */
-
-function rasterizeEmoji(emoji) {
-  const tile = document.createElement("canvas");
-  tile.width = SOURCE_SIZE;
-  tile.height = SOURCE_SIZE;
-  const tileCtx = tile.getContext("2d");
-  tileCtx.fillStyle = "#fff";
-  tileCtx.fillRect(0, 0, SOURCE_SIZE, SOURCE_SIZE);
-  tileCtx.font = `${Math.round(SOURCE_SIZE * 0.72)}px sans-serif`;
-  tileCtx.textAlign = "center";
-  tileCtx.textBaseline = "middle";
-  tileCtx.fillText(emoji, SOURCE_SIZE / 2, SOURCE_SIZE / 2 + SOURCE_SIZE * 0.04);
-  return tileCtx.getImageData(0, 0, SOURCE_SIZE, SOURCE_SIZE);
-}
-
-for (const emoji of PREMADE) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "premade-card";
-  button.textContent = emoji;
-  button.addEventListener("click", () => applySquiggleSource(rasterizeEmoji(emoji)));
-  $("#premadeGrid").appendChild(button);
-}
 
 function parsePremadeGcode(gcode) {
   const rawStrokes = [];

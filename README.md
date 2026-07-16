@@ -4,7 +4,7 @@ A drawing and public artwork gallery for a pen plotter running RepRapFirmware / 
 
 The canvas supports freehand pencil strokes, straight lines, rectangles, ellipses, and a drag eraser with one-step undo for each erase gesture.
 
-Built-in pictures include emoji squiggle sources and an asset-backed Roblox option. The Roblox card uses `assets/roblox.jpeg` for its preview and `assets/roblox.gcode` for its normalized vector paths; the app then generates the usual bed-sized, pen-controlled Duet job.
+Built-in pictures include an asset-backed Roblox option. Its card uses `assets/roblox.jpeg` for the preview and `assets/roblox.gcode` for normalized vector paths; the app then generates the usual bed-sized, pen-controlled Duet job.
 
 ## Use
 
