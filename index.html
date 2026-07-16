@@ -147,6 +147,7 @@
           <button data-drawing-tool="line" type="button" aria-pressed="false">╱ Line</button>
           <button data-drawing-tool="rectangle" type="button" aria-pressed="false">▭ Rectangle</button>
           <button data-drawing-tool="ellipse" type="button" aria-pressed="false">◯ Ellipse</button>
+          <button data-drawing-tool="eraser" type="button" aria-pressed="false">⌫ Eraser</button>
         </div>
 
         <div class="canvas-actions">
@@ -183,7 +184,7 @@
         </div>
         <section class="premade-section">
           <h2>Built-in pictures</h2>
-          <p class="premade-hint">Pick a picture to turn into a squiggle plot:</p>
+          <p class="premade-hint">Pick a picture to prepare a plot:</p>
           <div class="premade-grid" id="premadeGrid"></div>
         </section>
 
@@ -191,7 +192,7 @@
           <div class="gallery-heading">
             <div>
               <h2>Saved drawings</h2>
-              <p>Drawings shared publicly by visitors.</p>
+              <p>Open any drawing to edit a copy or print it. The original stays unchanged.</p>
             </div>
             <label for="gallerySort">Sort
               <select id="gallerySort">
@@ -240,6 +241,7 @@
         </div>
         <canvas id="saveDrawingPreview" width="420" height="420" aria-label="Preview of drawing to save"></canvas>
         <p class="save-preview-caption"><strong id="savePreviewName">Your drawing</strong> by <span id="savePreviewArtist">Your name</span></p>
+        <p class="save-remix-note hidden" id="saveRemixNote"></p>
         <label for="drawingName">Name of drawing</label>
         <input id="drawingName" type="text" maxlength="60" placeholder="e.g. Moon Garden" required autocomplete="off" />
         <label for="drawerName">Name of drawer</label>

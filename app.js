@@ -7,6 +7,7 @@ const JOB_END = ["M280 P0 S50", "G4 P40", "G28", "M84"];
 
 const INK = "#4a6cf7";
 const SOURCE_SIZE = 480; // px; square raster used for selfie / premade squiggling
+const ERASER_RADIUS = 0.025; // normalized canvas radius (about 12px on a 480px canvas)
 const PREMADE = ["😀", "🐱", "⭐", "❤️", "🌷", "🚀"];
 const PLOT_FILENAME = "small-plotter.gcode";
 const SAVED_DRAWINGS_KEY = "smallPlotter.savedDrawings.v1";
@@ -23,7 +24,12 @@ const state = {
   sendInProgress: false,
   drawingTool: "pencil",
   shapeStart: null,
+  eraserStartStrokes: null,
+  eraserLastPoint: null,
+  eraserChanged: false,
   galleryDrawing: null,
+  galleryCopyDirty: false,
+  premadeSource: null,
   galleryDrawings: [],
   galleryDeleteMode: false,
   adminUnlocked: false,
@@ -254,7 +260,10 @@ function render() {
 function updateUi() {
   const hasStrokes = state.strokes.length > 0;
   const squiggleMode = Boolean(state.sourceImage);
-  const readonly = squiggleMode || Boolean(state.galleryDrawing);
+  // Saved gallery drawings are opened as editable working copies. Their
+  // original records remain untouched unless this copy is explicitly saved,
+  // which always creates a new drawing ID.
+  const readonly = squiggleMode;
   drawButton.disabled = !hasStrokes;
   undoButton.disabled = readonly || !state.undoStack.length;
   redoButton.disabled = readonly || !state.redoStack.length;
@@ -640,7 +649,11 @@ async function sendToPlotter() {
   try { baseUrl = baseUrlFromEndpoint(); } catch (error) { showToast(error.message, "error"); return; }
   const filename = autoFileName();
   const gcode = generateGcode();
-  const galleryDrawingForPrint = state.galleryDrawing ? { ...state.galleryDrawing } : null;
+  // Only an unchanged gallery drawing earns a popularity print. Once edited,
+  // the canvas is an independent draft and must not mutate the source record.
+  const galleryDrawingForPrint = state.galleryDrawing && !state.galleryCopyDirty
+    ? { ...state.galleryDrawing }
+    : null;
   const jobId = filename.replace(/\.gcode$/, "");
   logLine("JOB", `${jobId} queued: ${gcode.split("\n").length} lines, ${state.strokes.length} strokes, ${Math.round(gcode.length / 1024)} KB, start=${$("#startAfterUpload").checked}`);
 
@@ -712,6 +725,12 @@ function snapshot() {
   state.redoStack = [];
 }
 
+function markGalleryCopyEdited() {
+  if (!state.galleryDrawing || state.galleryCopyDirty) return;
+  state.galleryCopyDirty = true;
+  logLine("GALLERY", `working copy of ${state.galleryDrawing.id} changed; source drawing will not be updated`);
+}
+
 function addPoint(event) {
   const point = normalizedEventPoint(event);
   const last = state.activeStroke[state.activeStroke.length - 1];
@@ -744,9 +763,99 @@ function shapeStroke(tool, start, end) {
   return points;
 }
 
+function eraseStrokeAt(stroke, center) {
+  if (!stroke.length) return null;
+  const sampleSpacing = ERASER_RADIUS / 3;
+  const samples = [stroke[0]];
+  for (let index = 1; index < stroke.length; index += 1) {
+    const start = stroke[index - 1];
+    const end = stroke[index];
+    const steps = Math.max(1, Math.ceil(distance(start, end) / sampleSpacing));
+    for (let step = 1; step <= steps; step += 1) {
+      const amount = step / steps;
+      samples.push({
+        x: start.x + (end.x - start.x) * amount,
+        y: start.y + (end.y - start.y) * amount,
+      });
+    }
+  }
+
+  let touched = false;
+  let currentPiece = [];
+  const pieces = [];
+  for (const point of samples) {
+    if (distance(point, center) <= ERASER_RADIUS) {
+      touched = true;
+      if (currentPiece.length) pieces.push(currentPiece);
+      currentPiece = [];
+    } else {
+      currentPiece.push(point);
+    }
+  }
+  if (currentPiece.length) pieces.push(currentPiece);
+  if (!touched) return null;
+  for (const piece of pieces) {
+    if (stroke.shape) piece.shape = true;
+    if (stroke.squiggle) piece.squiggle = true;
+  }
+  return pieces;
+}
+
+function eraseAt(point) {
+  const nextStrokes = [];
+  let changed = false;
+  for (const stroke of state.strokes) {
+    const pieces = eraseStrokeAt(stroke, point);
+    if (pieces === null) nextStrokes.push(stroke);
+    else {
+      changed = true;
+      nextStrokes.push(...pieces);
+    }
+  }
+  if (!changed) return false;
+  state.strokes = nextStrokes;
+  state.eraserChanged = true;
+  markGalleryCopyEdited();
+  return true;
+}
+
+function eraseTo(point) {
+  const start = state.eraserLastPoint || point;
+  const steps = Math.max(1, Math.ceil(distance(start, point) / (ERASER_RADIUS / 2)));
+  let changed = false;
+  for (let step = 1; step <= steps; step += 1) {
+    const amount = step / steps;
+    changed = eraseAt({
+      x: start.x + (point.x - start.x) * amount,
+      y: start.y + (point.y - start.y) * amount,
+    }) || changed;
+  }
+  state.eraserLastPoint = point;
+  if (changed) {
+    render();
+    updateUi();
+  }
+}
+
+function finishErasing(event) {
+  if (!state.eraserStartStrokes) return;
+  if (event && event.type !== "pointercancel") eraseTo(normalizedEventPoint(event));
+  if (event && canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+  if (state.eraserChanged) {
+    state.undoStack.push(state.eraserStartStrokes);
+    if (state.undoStack.length > 50) state.undoStack.shift();
+    state.redoStack = [];
+  }
+  state.eraserStartStrokes = null;
+  state.eraserLastPoint = null;
+  state.eraserChanged = false;
+  updateUi();
+}
+
 function setDrawingTool(tool) {
-  if (!["pencil", "line", "rectangle", "ellipse"].includes(tool)) return;
+  if (!["pencil", "line", "rectangle", "ellipse", "eraser"].includes(tool)) return;
   state.drawingTool = tool;
+  plottingBed.classList.toggle("using-eraser", tool === "eraser");
   for (const button of $$('[data-drawing-tool]')) {
     const active = button.dataset.drawingTool === tool;
     button.classList.toggle("active", active);
@@ -756,11 +865,21 @@ function setDrawingTool(tool) {
 }
 
 canvas.addEventListener("pointerdown", (event) => {
-  if (state.sourceImage || state.galleryDrawing) return;
+  if (state.sourceImage) return;
   if (event.button !== undefined && event.button !== 0) return;
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
   const point = normalizedEventPoint(event);
+  if (state.drawingTool === "eraser") {
+    state.eraserStartStrokes = state.strokes;
+    state.eraserLastPoint = point;
+    state.eraserChanged = false;
+    if (eraseAt(point)) {
+      render();
+      updateUi();
+    }
+    return;
+  }
   state.shapeStart = point;
   state.activeStroke = state.drawingTool === "pencil" ? [point] : shapeStroke(state.drawingTool, point, point);
   updateUi();
@@ -768,6 +887,12 @@ canvas.addEventListener("pointerdown", (event) => {
 });
 
 canvas.addEventListener("pointermove", (event) => {
+  if (state.eraserStartStrokes) {
+    event.preventDefault();
+    const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
+    for (const pointEvent of coalesced.length ? coalesced : [event]) eraseTo(normalizedEventPoint(pointEvent));
+    return;
+  }
   if (!state.activeStroke) return;
   event.preventDefault();
   if (state.drawingTool === "pencil") {
@@ -780,9 +905,14 @@ canvas.addEventListener("pointermove", (event) => {
 });
 
 function finishStroke(event) {
+  if (state.eraserStartStrokes) {
+    finishErasing(event);
+    return;
+  }
   if (!state.activeStroke) return;
   if (event && canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
   snapshot();
+  markGalleryCopyEdited();
   state.strokes = state.strokes.concat([state.activeStroke]);
   state.activeStroke = null;
   state.shapeStart = null;
@@ -799,6 +929,7 @@ for (const button of $$('[data-drawing-tool]')) {
 
 function undo() {
   if (!state.undoStack.length) return;
+  markGalleryCopyEdited();
   state.redoStack.push(state.strokes);
   state.strokes = state.undoStack.pop();
   render();
@@ -807,6 +938,7 @@ function undo() {
 
 function redo() {
   if (!state.redoStack.length) return;
+  markGalleryCopyEdited();
   state.undoStack.push(state.strokes);
   state.strokes = state.redoStack.pop();
   render();
@@ -816,6 +948,7 @@ function redo() {
 function clearDrawing() {
   if (!state.strokes.length) return;
   snapshot();
+  markGalleryCopyEdited();
   state.strokes = [];
   setSquiggleSource(null);
   render();
@@ -949,6 +1082,7 @@ function applySquigglePreset(name) {
 function applySquiggleSource(image, preset = "premade") {
   logLine("APP", `squiggle source set (${preset} preset)`);
   clearGalleryDrawing();
+  state.premadeSource = preset === "premade" ? "squiggle" : null;
   applySquigglePreset(preset);
   setSquiggleSource(image);
   showView("draw");
@@ -1078,6 +1212,96 @@ for (const emoji of PREMADE) {
   $("#premadeGrid").appendChild(button);
 }
 
+function parsePremadeGcode(gcode) {
+  const rawStrokes = [];
+  let activeStroke = null;
+  let x = null;
+  let y = null;
+
+  for (const line of gcode.split(/\r?\n/)) {
+    const command = line.match(/^\s*(G0|G1)\b/i)?.[1]?.toUpperCase();
+    if (!command) continue;
+    const xMatch = line.match(/\bX(-?(?:\d+\.?\d*|\.\d+))/i);
+    const yMatch = line.match(/\bY(-?(?:\d+\.?\d*|\.\d+))/i);
+    if (xMatch) x = Number(xMatch[1]);
+    if (yMatch) y = Number(yMatch[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const point = { x, y };
+
+    if (command === "G0") {
+      if (activeStroke?.length > 1) rawStrokes.push(activeStroke);
+      activeStroke = [point];
+    } else if (activeStroke) {
+      const previous = activeStroke[activeStroke.length - 1];
+      if (previous.x !== point.x || previous.y !== point.y) activeStroke.push(point);
+    }
+  }
+  if (activeStroke?.length > 1) rawStrokes.push(activeStroke);
+  if (!rawStrokes.length) throw new Error("The Roblox G-code does not contain any drawable paths.");
+
+  const points = rawStrokes.flat();
+  const minX = Math.min(...points.map((point) => point.x));
+  const maxX = Math.max(...points.map((point) => point.x));
+  const minY = Math.min(...points.map((point) => point.y));
+  const maxY = Math.max(...points.map((point) => point.y));
+  const width = maxX - minX;
+  const height = maxY - minY;
+  const span = Math.max(width, height);
+  if (!Number.isFinite(span) || span <= 0) throw new Error("The Roblox G-code has invalid coordinates.");
+  const offsetX = (span - width) / 2;
+  const offsetY = (span - height) / 2;
+
+  return rawStrokes.map((rawStroke) => {
+    const stroke = rawStroke.map((point) => ({
+      x: (point.x - minX + offsetX) / span,
+      // Plotter coordinates grow upward; canvas coordinates grow downward.
+      y: 1 - (point.y - minY + offsetY) / span,
+    }));
+    stroke.shape = true;
+    return stroke;
+  });
+}
+
+async function openRobloxPremade(button) {
+  button.disabled = true;
+  logLine("PREMADE", "loading Roblox preview paths from assets/roblox.gcode");
+  try {
+    const response = await fetch("assets/roblox.gcode", { cache: "no-store" });
+    if (!response.ok) throw new Error(`Roblox G-code returned HTTP ${response.status}`);
+    const gcode = await response.text();
+    const strokes = parsePremadeGcode(gcode);
+    setSquiggleSource(null);
+    clearGalleryDrawing();
+    state.premadeSource = "roblox";
+    state.strokes = strokes;
+    state.undoStack = [];
+    state.redoStack = [];
+    state.activeStroke = null;
+    setDrawingTool("pencil");
+    showView("draw");
+    render();
+    updateUi();
+    logLine("PREMADE", `Roblox loaded: ${strokes.length} G-code paths, ${strokes.reduce((sum, stroke) => sum + stroke.length, 0)} points`);
+  } catch (error) {
+    logLine("PREMADE", `Roblox load failed: ${error.message || error}`);
+    showToast(error.message || "Could not load the Roblox drawing.", "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+const robloxButton = document.createElement("button");
+robloxButton.type = "button";
+robloxButton.className = "premade-card premade-image-card";
+robloxButton.setAttribute("aria-label", "Open Roblox premade drawing");
+const robloxPreview = document.createElement("img");
+robloxPreview.src = "assets/roblox.jpeg";
+robloxPreview.alt = "";
+robloxPreview.loading = "lazy";
+robloxButton.appendChild(robloxPreview);
+robloxButton.addEventListener("click", () => openRobloxPremade(robloxButton));
+$("#premadeGrid").appendChild(robloxButton);
+
 /* ---------- saved drawings gallery ---------- */
 
 let galleryLoadSequence = 0;
@@ -1175,7 +1399,10 @@ function renderGallery() {
     const openButton = document.createElement("button");
     openButton.type = "button";
     openButton.className = "saved-card-open";
-    openButton.setAttribute("aria-label", `Open ${drawing.name} by ${drawing.artist}`);
+    const remixDescription = drawing.remixOf
+      ? `, remix of ${drawing.remixOf.name} by ${drawing.remixOf.artist}`
+      : "";
+    openButton.setAttribute("aria-label", `Open ${drawing.name} by ${drawing.artist}${remixDescription}`);
     const preview = document.createElement("canvas");
     preview.width = 300;
     preview.height = 300;
@@ -1186,6 +1413,11 @@ function renderGallery() {
     title.textContent = drawing.name;
     const artist = document.createElement("span");
     artist.textContent = `by ${drawing.artist}`;
+    const remix = drawing.remixOf && document.createElement("span");
+    if (remix) {
+      remix.className = "saved-card-remix";
+      remix.textContent = `↪ Remix of ${drawing.remixOf.name} by ${drawing.remixOf.artist}`;
+    }
     const meta = document.createElement("span");
     meta.className = "saved-card-meta";
     const date = document.createElement("span");
@@ -1193,7 +1425,9 @@ function renderGallery() {
     const prints = document.createElement("span");
     prints.textContent = `${Number(drawing.prints) || 0} print${Number(drawing.prints) === 1 ? "" : "s"}`;
     meta.append(date, prints);
-    copy.append(title, artist, meta);
+    copy.append(title, artist);
+    if (remix) copy.appendChild(remix);
+    copy.appendChild(meta);
     openButton.append(preview, copy);
     openButton.addEventListener("click", () => openGalleryDrawing(drawing));
     card.appendChild(openButton);
@@ -1236,20 +1470,23 @@ function updateSavedDrawingBanner() {
   const drawing = state.galleryDrawing;
   $("#savedDrawingBanner").classList.toggle("hidden", !drawing);
   if (!drawing) return;
-  $("#savedDrawingAttribution").textContent = `${drawing.name} by ${drawing.artist}`;
+  $("#savedDrawingAttribution").textContent = `Editing a copy of ${drawing.name} by ${drawing.artist}`;
   const count = Number(drawing.prints) || 0;
   $("#savedDrawingPrints").textContent = `${count} public print${count === 1 ? "" : "s"}`;
 }
 
 function clearGalleryDrawing() {
   state.galleryDrawing = null;
+  state.galleryCopyDirty = false;
   updateSavedDrawingBanner();
 }
 
 function openGalleryDrawing(drawing) {
   state.sourceImage = null;
+  state.premadeSource = null;
   squigglePanel.classList.add("hidden");
   state.galleryDrawing = { ...drawing };
+  state.galleryCopyDirty = false;
   state.strokes = deserializeStrokes(drawing.strokes);
   state.undoStack = [];
   state.redoStack = [];
@@ -1259,7 +1496,7 @@ function openGalleryDrawing(drawing) {
   showView("draw");
   render();
   updateUi();
-  logLine("GALLERY", `opened ${drawing.id} (${drawing.name} by ${drawing.artist})`);
+  logLine("GALLERY", `opened editable copy of ${drawing.id} (${drawing.name} by ${drawing.artist}); original remains unchanged`);
 }
 
 async function deleteGalleryDrawing(drawing) {
@@ -1302,11 +1539,16 @@ async function deleteAllGalleryDrawings() {
 }
 
 function openSaveDrawingModal() {
-  if (!state.strokes.length || state.sourceImage || state.galleryDrawing) return;
+  if (!state.strokes.length || state.sourceImage) return;
   $("#drawingName").value = "";
   $("#drawerName").value = "";
   $("#savePreviewName").textContent = "Your drawing";
   $("#savePreviewArtist").textContent = "Your name";
+  const remixNote = $("#saveRemixNote");
+  remixNote.classList.toggle("hidden", !state.galleryDrawing);
+  remixNote.textContent = state.galleryDrawing
+    ? `↪ This will be saved as a remix of ${state.galleryDrawing.name} by ${state.galleryDrawing.artist}.`
+    : "";
   paintDrawingPreview($("#saveDrawingPreview"), state.strokes);
   $("#saveDrawingModal").classList.remove("hidden");
   $("#drawingName").focus();
@@ -1332,6 +1574,9 @@ async function saveDrawing(event) {
   button.classList.add("saving");
   $(".save-submit-label").textContent = "Saving…";
   const draft = {
+    // A saved-gallery edit is a fork, never an overwrite. Every save receives
+    // a fresh ID so neither localStorage nor the public API can replace the
+    // drawing that was opened.
     id: createDrawingId(),
     name,
     artist,
@@ -1340,6 +1585,14 @@ async function saveDrawing(event) {
     prints: 0,
     localOnly: true,
   };
+  if (state.galleryDrawing) {
+    draft.remixOf = {
+      id: state.galleryDrawing.id,
+      name: state.galleryDrawing.name,
+      artist: state.galleryDrawing.artist,
+    };
+    logLine("GALLERY", `saving new drawing ${draft.id} from edited copy of ${state.galleryDrawing.id}; source remains unchanged`);
+  }
   const savedLocally = upsertLocalDrawing(draft);
   const animationStarted = performance.now();
   let published = null;
@@ -1364,7 +1617,7 @@ async function saveDrawing(event) {
   else showToast("The drawing could not be saved.", "error");
 }
 
-async function recordGalleryPrint(sourceDrawing = state.galleryDrawing) {
+async function recordGalleryPrint(sourceDrawing = state.galleryCopyDirty ? null : state.galleryDrawing) {
   if (!sourceDrawing) return;
   let drawing = { ...sourceDrawing, prints: (Number(sourceDrawing.prints) || 0) + 1 };
   upsertLocalDrawing(drawing);
@@ -1406,9 +1659,10 @@ $("#deleteAllDrawings").addEventListener("click", deleteAllGalleryDrawings);
 
 $("#goDraw").addEventListener("click", () => {
   // Freehand mode starts fresh: squiggle strokes have no clear/undo controls.
-  if (state.sourceImage || state.galleryDrawing) {
+  if (state.sourceImage || state.galleryDrawing || state.premadeSource) {
     setSquiggleSource(null);
     clearGalleryDrawing();
+    state.premadeSource = null;
     state.strokes = [];
     state.undoStack = [];
     state.redoStack = [];
@@ -1424,6 +1678,15 @@ $("#backFromDraw").addEventListener("click", () => {
   if (state.galleryDrawing) {
     clearGalleryDrawing();
     state.strokes = [];
+    showView("premade");
+    updateUi();
+  } else if (state.premadeSource) {
+    setSquiggleSource(null);
+    state.premadeSource = null;
+    state.strokes = [];
+    state.undoStack = [];
+    state.redoStack = [];
+    state.activeStroke = null;
     showView("premade");
     updateUi();
   } else {

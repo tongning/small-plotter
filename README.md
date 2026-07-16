@@ -2,6 +2,10 @@
 
 A drawing and public artwork gallery for a pen plotter running RepRapFirmware / Duet Web Control.
 
+The canvas supports freehand pencil strokes, straight lines, rectangles, ellipses, and a drag eraser with one-step undo for each erase gesture.
+
+Built-in pictures include emoji squiggle sources and an asset-backed Roblox option. The Roblox card uses `assets/roblox.jpeg` for its preview and `assets/roblox.gcode` for its normalized vector paths; the app then generates the usual bed-sized, pen-controlled Duet job.
+
 ## Use
 
 1. Run `node server.mjs` (defaults to `http://127.0.0.1:8080`).
@@ -12,7 +16,7 @@ A drawing and public artwork gallery for a pen plotter running RepRapFirmware / 
 
 There is no build step or package install. Public saved drawings and their print counts are stored in `.data/drawings.json`; `.data/` is intentionally ignored by Git. Each saved drawing is also copied to that browser's `localStorage`, so the artist retains a local copy if the public server is temporarily unavailable.
 
-The **Pick a premade picture** view includes the public saved-drawings gallery, sortable by recency or popularity. Popularity is the number of times a saved drawing has been sent to the plotter. Unlocking the admin panel can temporarily show per-drawing delete buttons or permanently delete the full gallery after confirmation.
+The **Pick a premade picture** view includes the public saved-drawings gallery, sortable by recency or popularity. Opening a saved drawing creates an editable working copy; the original remains unchanged, and saving the copy creates a new gallery entry with a visible “Remix of …” attribution. Popularity is the number of times an unchanged saved drawing has been sent to the plotter. Unlocking the admin panel can temporarily show per-drawing delete buttons or permanently delete the full gallery after confirmation.
 
 ## Generated G-code
 

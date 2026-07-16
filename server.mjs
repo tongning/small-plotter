@@ -19,6 +19,9 @@ const MAX_POINTS = 50000;
 const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
+  ".gcode": "text/plain; charset=utf-8",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
@@ -108,12 +111,23 @@ function cleanDrawing(input) {
       shape: Boolean(stroke.shape),
     };
   });
-  return {
+  const drawing = {
     id: /^[a-f\d-]{36}$/i.test(String(input.id || "")) ? String(input.id) : randomUUID(),
     name: cleanText(input.name, "Drawing name"),
     artist: cleanText(input.artist, "Drawer name"),
     strokes,
   };
+  if (input.remixOf != null) {
+    if (!input.remixOf || typeof input.remixOf !== "object" || !/^[a-f\d-]{36}$/i.test(String(input.remixOf.id || ""))) {
+      throw httpError(400, "Remix source is invalid.");
+    }
+    drawing.remixOf = {
+      id: String(input.remixOf.id),
+      name: cleanText(input.remixOf.name, "Remix drawing name"),
+      artist: cleanText(input.remixOf.artist, "Remix drawer name"),
+    };
+  }
+  return drawing;
 }
 
 function requireAdmin(request) {
