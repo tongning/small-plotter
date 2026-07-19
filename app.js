@@ -8,6 +8,10 @@ const JOB_END = ["M280 P0 S50", "G4 P40", "G28", "M84"];
 const INK = "#4a6cf7";
 const SOURCE_SIZE = 480; // px; square raster used for selfie squiggling
 const ERASER_RADIUS = 0.025; // normalized canvas radius (about 12px on a 480px canvas)
+const DEFAULT_SQUIGGLE_LIMITS = { lines: 60, amp: 3 };
+const SELFIE_SQUIGGLE_LIMITS = { lines: 45, amp: 1.5 };
+const FILL_RASTER = 480; // px; offscreen raster the fill tool flood-fills
+const FILL_SPACING = 10; // px between hatch lines on that raster (~2.5mm on the default bed)
 const PLOT_FILENAME = "small-plotter.gcode";
 const SAVED_DRAWINGS_KEY = "smallPlotter.savedDrawings.v1";
 const APP_SETTINGS_KEY = "smallPlotter.settings.v1";
@@ -37,6 +41,10 @@ const state = {
   galleryDrawings: [],
   galleryDeleteMode: false,
   adminUnlocked: false,
+  selfieSize: "3:4",
+  selfieOriginal: null, // last capture as taken
+  selfieRemoved: null, // background-removed copy of it, computed on demand
+  selfieRemovalPromise: null, // in-flight/cached removal for the current capture
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -883,8 +891,98 @@ function finishErasing(event) {
   updateUi();
 }
 
+/* ---------- fill (diagonal hatch) ---------- */
+
+// Strokes rasterized as region boundaries. Drawn thicker than on screen so
+// anti-aliased diagonals can't leak the flood fill.
+function fillCoverageMask() {
+  const size = FILL_RASTER;
+  const raster = document.createElement("canvas");
+  raster.width = size;
+  raster.height = size;
+  const rasterCtx = raster.getContext("2d", { willReadFrequently: true });
+  for (const stroke of state.strokes) drawStrokeOn(rasterCtx, size, stroke, 4);
+  const { data } = rasterCtx.getImageData(0, 0, size, size);
+  const covered = new Uint8Array(size * size);
+  for (let index = 0; index < covered.length; index += 1) {
+    covered[index] = data[index * 4 + 3] > 32 ? 1 : 0;
+  }
+  return covered;
+}
+
+// 4-connected flood fill from the tapped pixel; returns the region mask, or
+// null when the tap landed on a stroke.
+function floodRegion(covered, startX, startY) {
+  const size = FILL_RASTER;
+  const start = startY * size + startX;
+  if (covered[start]) return null;
+  const inside = new Uint8Array(size * size);
+  const stack = [start];
+  inside[start] = 1;
+  while (stack.length) {
+    const index = stack.pop();
+    const x = index % size;
+    const neighbors = [x > 0 ? index - 1 : -1, x < size - 1 ? index + 1 : -1, index - size, index + size];
+    for (const neighbor of neighbors) {
+      if (neighbor >= 0 && neighbor < inside.length && !inside[neighbor] && !covered[neighbor]) {
+        inside[neighbor] = 1;
+        stack.push(neighbor);
+      }
+    }
+  }
+  return inside;
+}
+
+// 45° hatch lines clipped to the region, one stroke per run. Every other
+// stroke is reversed so the pen travels less between neighboring lines.
+function hatchStrokes(inside) {
+  const size = FILL_RASTER;
+  const step = Math.round(FILL_SPACING * Math.SQRT2); // diagonal offset for perpendicular FILL_SPACING
+  const strokes = [];
+  for (let offset = -(size - 1); offset < size; offset += step) {
+    // Walk the diagonal x - y = offset from top to bottom.
+    const yStart = Math.max(0, -offset);
+    const yEnd = Math.min(size - 1, size - 1 - offset);
+    let runStart = -1;
+    for (let y = yStart; y <= yEnd; y += 1) {
+      const inRegion = inside[y * size + y + offset];
+      if (inRegion && runStart < 0) runStart = y;
+      if (runStart >= 0 && (!inRegion || y === yEnd)) {
+        const runEnd = inRegion ? y : y - 1;
+        if (runEnd - runStart >= 2) {
+          const ends = [runStart, runEnd].map((runY) => ({
+            x: (runY + offset + 0.5) / size,
+            y: (runY + 0.5) / size,
+          }));
+          strokes.push(strokes.length % 2 ? ends.reverse() : ends);
+        }
+        runStart = -1;
+      }
+    }
+  }
+  return strokes;
+}
+
+function fillAt(point) {
+  const size = FILL_RASTER;
+  const x = Math.min(size - 1, Math.floor(point.x * size));
+  const y = Math.min(size - 1, Math.floor(point.y * size));
+  const inside = floodRegion(fillCoverageMask(), x, y);
+  const hatch = inside ? hatchStrokes(inside) : [];
+  if (!hatch.length) {
+    showToast("Tap an open area to fill it.", "error");
+    return;
+  }
+  snapshot();
+  markGalleryCopyEdited();
+  state.strokes = state.strokes.concat(hatch);
+  render();
+  updateUi();
+  logLine("DRAW", `fill added ${hatch.length} hatch lines`);
+}
+
 function setDrawingTool(tool) {
-  if (!["pencil", "line", "rectangle", "ellipse", "eraser"].includes(tool)) return;
+  if (!["pencil", "line", "rectangle", "ellipse", "fill", "eraser"].includes(tool)) return;
   state.drawingTool = tool;
   plottingBed.classList.toggle("using-eraser", tool === "eraser");
   for (const button of $$('[data-drawing-tool]')) {
@@ -909,6 +1007,10 @@ canvas.addEventListener("pointerdown", (event) => {
       render();
       updateUi();
     }
+    return;
+  }
+  if (state.drawingTool === "fill") {
+    fillAt(point);
     return;
   }
   state.shapeStart = point;
@@ -989,13 +1091,18 @@ function clearDrawing() {
 /* ---------- squiggle (after mitxela's plotterfun squiggle.js) ---------- */
 
 function squiggleParams() {
+  const limits = state.squigglePreset === "selfie" ? {
+    lines: Number($("#sqLines").max) || SELFIE_SQUIGGLE_LIMITS.lines,
+    amp: Number($("#sqAmp").max) || SELFIE_SQUIGGLE_LIMITS.amp,
+  } : DEFAULT_SQUIGGLE_LIMITS;
   return {
-    lineCount: Math.min(safeNumber($("#sqLines").value, 40, 1), 60),
+    lineCount: Math.min(safeNumber($("#sqLines").value, 40, 1), limits.lines),
     frequency: safeNumber($("#sqFreq").value, 60, 1),
-    amplitude: safeNumber($("#sqAmp").value, 1.5, 0.1),
+    amplitude: Math.min(safeNumber($("#sqAmp").value, 1.5, 0.1), limits.amp),
     brightness: Number($("#sqBright").value) || 0,
     contrast: Number($("#sqContrast").value) || 0,
     modulation: $("#sqMod").value,
+    sizePercent: Math.min(safeNumber($("#sqSize").value, 100, 25), 100),
   };
 }
 
@@ -1016,37 +1123,63 @@ function pixelProcessor(image, brightness, contrast) {
 // sine cycle gets at least 8 samples — a fixed step aliases at high
 // frequency, which shows up as interference-looking noise, not clean waves.
 function squiggleStrokes(image) {
-  const { lineCount, frequency, amplitude, brightness, contrast, modulation } = squiggleParams();
+  const { lineCount, frequency, amplitude, brightness, contrast, modulation, sizePercent } = squiggleParams();
   const getPixel = pixelProcessor(image, brightness, contrast);
   const { width, height } = image;
-  const spacing = width / lineCount;
-  // The frequency slider counts full sine cycles down the page at full black.
-  const omegaMax = (2 * Math.PI * frequency) / height; // rad per px
+  // Narrow sources (portrait selfies) keep full height and sit centered
+  // horizontally; the size slider shrinks the whole plot about the center.
+  // Line count, wavelength, and amplitude all track the plotted extent so
+  // stroke spacing and wave shape on paper match a full-size full-frame plot.
+  const scale = sizePercent / 100;
+  const aspect = Math.min(1, width / height);
+  const xSpan = aspect * scale;
+  const xOffset = (1 - xSpan) / 2;
+  const yOffset = (1 - scale) / 2;
+  const lineTotal = Math.max(1, Math.round(lineCount * xSpan));
+  const spacing = width / lineTotal;
+  // The frequency slider counts full sine cycles down a full page at black.
+  const omegaMax = (2 * Math.PI * frequency * scale) / height; // rad per px
   const maxPhaseStep = Math.PI / 4;
   const strokes = [];
 
-  for (let lineIndex = 0; lineIndex < lineCount; lineIndex += 1) {
+  // Transparent pixels (removed background) break a scanline into segments
+  // so the pen lifts over them instead of drawing a flat line through.
+  const alphaAt = (x, y) => image.data[4 * (Math.floor(x) + Math.floor(y) * width) + 3];
+
+  for (let lineIndex = 0; lineIndex < lineTotal; lineIndex += 1) {
     const x = spacing * (lineIndex + 0.5);
     let phase = 0;
     let y = 0;
-    const line = [];
+    let line = [];
+    const flushLine = () => {
+      if (line.length > 1) {
+        line.squiggle = true;
+        strokes.push(line);
+      }
+      line = [];
+    };
     while (true) {
-      const z = getPixel(x, Math.min(y, height - 1));
-      const zAmp = modulation === "FM" ? 255 : z;
-      const zFreq = modulation === "AM" ? 255 : z;
-      const r = amplitude * zAmp / lineCount;
-      line.push({
-        x: Math.max(0, Math.min(1, (x + Math.sin(phase) * r) / width)),
-        y: y / height,
-      });
+      const sampleY = Math.min(y, height - 1);
+      const blank = alphaAt(x, sampleY) < 128;
+      const z = blank ? 0 : getPixel(x, sampleY);
+      if (blank) {
+        flushLine();
+      } else {
+        const zAmp = modulation === "FM" ? 255 : z;
+        const r = amplitude * zAmp / lineCount / scale;
+        line.push({
+          x: xOffset + xSpan * Math.max(0, Math.min(1, (x + Math.sin(phase) * r) / width)),
+          y: yOffset + scale * (y / height),
+        });
+      }
       if (y >= height) break;
+      const zFreq = modulation === "AM" ? 255 : z;
       const omega = omegaMax * zFreq / 255;
       const step = omega > 0 ? Math.min(3, Math.max(0.25, maxPhaseStep / omega)) : 3;
       y = Math.min(y + step, height);
       phase += omega * step;
     }
-    line.squiggle = true;
-    strokes.push(line);
+    flushLine();
   }
   return strokes;
 }
@@ -1071,8 +1204,8 @@ function regenerateSquiggle() {
 // selfie preset trades in extra contrast and finer lines. The selfie factory
 // values can be overridden from the admin panel (stored in localStorage).
 const SQUIGGLE_PRESETS = {
-  premade: { lines: 40, freq: 60, amp: 1.5, bright: 0, contrast: 0, mod: "both" },
-  selfie: { lines: 45, freq: 90, amp: 1.7, bright: 0, contrast: 40, mod: "AM" },
+  premade: { lines: 40, freq: 60, amp: 1.5, bright: 0, contrast: 0, mod: "both", size: 100 },
+  selfie: { lines: 45, freq: 90, amp: 1.5, bright: 0, contrast: 40, mod: "AM", size: 100 },
 };
 
 const SELFIE_PRESET_KEY = "selfiePreset";
@@ -1086,28 +1219,37 @@ function getSelfiePreset() {
   let stored = {};
   try { stored = JSON.parse(localStorage.getItem(SELFIE_PRESET_KEY)) || {}; } catch { /* corrupted store */ }
   const factory = SQUIGGLE_PRESETS.selfie;
+  const maxLines = clampNumber(stored.maxLines, 10, DEFAULT_SQUIGGLE_LIMITS.lines, SELFIE_SQUIGGLE_LIMITS.lines);
+  const maxAmp = clampNumber(stored.maxAmp, 0.1, DEFAULT_SQUIGGLE_LIMITS.amp, SELFIE_SQUIGGLE_LIMITS.amp);
   return {
-    lines: clampNumber(stored.lines, 10, 60, factory.lines),
+    maxLines,
+    maxAmp,
+    lines: clampNumber(stored.lines, 10, maxLines, factory.lines),
     freq: clampNumber(stored.freq, 20, 100, factory.freq),
-    amp: clampNumber(stored.amp, 0.1, 3, factory.amp),
+    amp: clampNumber(stored.amp, 0.1, maxAmp, factory.amp),
     bright: clampNumber(stored.bright, -100, 100, factory.bright),
     contrast: clampNumber(stored.contrast, -100, 100, factory.contrast),
     mod: ["both", "AM", "FM"].includes(stored.mod) ? stored.mod : factory.mod,
+    size: clampNumber(stored.size, 25, 100, factory.size),
   };
 }
 
 function applySquigglePreset(name) {
   state.squigglePreset = name;
   const preset = name === "selfie" ? getSelfiePreset() : SQUIGGLE_PRESETS[name];
+  const limits = name === "selfie" ? { lines: preset.maxLines, amp: preset.maxAmp } : DEFAULT_SQUIGGLE_LIMITS;
+  $("#sqLines").max = String(limits.lines);
+  $("#sqAmp").max = String(limits.amp);
   for (const [slider, output, value] of [
     ["#sqLines", "#sqLinesValue", preset.lines], ["#sqFreq", "#sqFreqValue", preset.freq],
     ["#sqAmp", "#sqAmpValue", preset.amp], ["#sqBright", "#sqBrightValue", preset.bright],
-    ["#sqContrast", "#sqContrastValue", preset.contrast],
+    ["#sqContrast", "#sqContrastValue", preset.contrast], ["#sqSize", "#sqSizeValue", preset.size],
   ]) {
     $(slider).value = value;
     $(output).textContent = String(value);
   }
   $("#sqMod").value = preset.mod;
+  $("#removeBgRow").classList.toggle("hidden", name !== "selfie");
 }
 
 function applySquiggleSource(image, preset = "premade") {
@@ -1122,7 +1264,7 @@ function applySquiggleSource(image, preset = "premade") {
 
 for (const [slider, output] of [
   ["#sqLines", "#sqLinesValue"], ["#sqFreq", "#sqFreqValue"], ["#sqAmp", "#sqAmpValue"],
-  ["#sqBright", "#sqBrightValue"], ["#sqContrast", "#sqContrastValue"],
+  ["#sqBright", "#sqBrightValue"], ["#sqContrast", "#sqContrastValue"], ["#sqSize", "#sqSizeValue"],
 ]) {
   $(slider).addEventListener("input", () => {
     $(output).textContent = $(slider).value;
@@ -1142,6 +1284,9 @@ let cameraStream = null;
 
 async function startCamera() {
   $("#cameraError").classList.add("hidden");
+  // Load and compile the segmentation model while the visitor lines up their
+  // shot, so the first background-removal tap does not pay the cold-start cost.
+  warmSegmenter().catch((error) => logLine("SELFIE", `segmenter warm-up failed: ${error.message || error}`));
   if (cameraStream) return;
   if (!navigator.mediaDevices?.getUserMedia) {
     showCameraError("This browser can't open a camera. Try Chrome or Safari over HTTPS.");
@@ -1172,22 +1317,155 @@ function showCameraError(message) {
 }
 
 // Mirrored center-crop of the live video, matching what the preview shows.
+// 3:4 takes a portrait crop: full height, three quarters of the width.
 function captureFrame() {
   const video = cameraVideo;
-  const side = Math.min(video.videoWidth, video.videoHeight);
-  const sx = (video.videoWidth - side) / 2;
-  const sy = (video.videoHeight - side) / 2;
+  const srcHeight = Math.min(video.videoWidth, video.videoHeight);
+  const srcWidth = state.selfieSize === "3:4" ? srcHeight * 0.75 : srcHeight;
+  const sx = (video.videoWidth - srcWidth) / 2;
+  const sy = (video.videoHeight - srcHeight) / 2;
+  const outWidth = Math.round(SOURCE_SIZE * (srcWidth / srcHeight));
   const frame = document.createElement("canvas");
-  frame.width = SOURCE_SIZE;
+  frame.width = outWidth;
   frame.height = SOURCE_SIZE;
   const frameCtx = frame.getContext("2d");
-  frameCtx.translate(SOURCE_SIZE, 0);
+  frameCtx.translate(outWidth, 0);
   frameCtx.scale(-1, 1);
-  frameCtx.drawImage(video, sx, sy, side, side, 0, 0, SOURCE_SIZE, SOURCE_SIZE);
-  return frameCtx.getImageData(0, 0, SOURCE_SIZE, SOURCE_SIZE);
+  frameCtx.drawImage(video, sx, sy, srcWidth, srcHeight, 0, 0, outWidth, SOURCE_SIZE);
+  return frameCtx.getImageData(0, 0, outWidth, SOURCE_SIZE);
 }
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ---------- background removal (on-device ML, vendored TF.js) ---------- */
+
+const REMOVE_BG_KEY = "smallPlotter.removeBackground";
+let segmenterPromise = null;
+let segmenterWarmupPromise = null;
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error(`could not load ${src}`));
+    document.head.append(script);
+  });
+}
+
+// Lazily loads the vendored TF.js runtime and the MediaPipe selfie
+// segmentation model. Both arrive via plain script tags with the weights
+// embedded, so this works offline and straight from file://.
+function loadSegmenter() {
+  segmenterPromise ||= (async () => {
+    if (!window.tf) await loadScript("vendor/tf.min.js");
+    if (!window.SELFIE_MODEL) await loadScript("vendor/selfie-model.js");
+    const { modelJson, weightsBase64 } = window.SELFIE_MODEL;
+    const binary = atob(weightsBase64);
+    const weightData = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) weightData[i] = binary.charCodeAt(i);
+    return tf.loadGraphModel({
+      load: async () => ({
+        modelTopology: modelJson.modelTopology,
+        weightSpecs: modelJson.weightsManifest.flatMap((group) => group.weights),
+        weightData: weightData.buffer,
+      }),
+    });
+  })();
+  segmenterPromise.catch(() => { segmenterPromise = null; }); // allow a retry after a failure
+  return segmenterPromise;
+}
+
+// Run one dummy inference to initialize the TensorFlow backend and compile the
+// model's kernels before a real selfie needs them.
+function warmSegmenter() {
+  segmenterWarmupPromise ||= (async () => {
+    const model = await loadSegmenter();
+    await tf.ready();
+    const [, inputHeight, inputWidth] = model.inputs[0].shape;
+    const outputs = tf.tidy(() => {
+      const result = model.predict(tf.zeros([1, inputHeight, inputWidth, 3]));
+      return Array.isArray(result) ? result : [result];
+    });
+    try {
+      await Promise.all(outputs.map((output) => output.data()));
+    } finally {
+      for (const output of outputs) output.dispose();
+    }
+    return model;
+  })();
+  segmenterWarmupPromise.catch(() => { segmenterWarmupPromise = null; });
+  return segmenterWarmupPromise;
+}
+
+// Person-probability mask for the photo, one float (0..1) per pixel.
+async function personMask(image) {
+  const model = await warmSegmenter();
+  const [, inputHeight, inputWidth] = model.inputs[0].shape;
+  const maskTensor = tf.tidy(() => {
+    const input = tf.image.resizeBilinear(tf.browser.fromPixels(image), [inputHeight, inputWidth])
+      .toFloat().div(255).expandDims(0);
+    const output = model.predict(input);
+    const channels = Array.isArray(output) ? output[0] : output;
+    // The model emits [background, person] channels; keep the person one.
+    const person = channels.squeeze([0]).slice([0, 0, 1], [-1, -1, 1]);
+    return tf.image.resizeBilinear(person, [image.height, image.width]);
+  });
+  const values = await maskTensor.data();
+  maskTensor.dispose();
+  return values;
+}
+
+// Cached background-removed copy of the current capture, so the panel
+// checkbox can flip back and forth without re-running the model.
+async function removedSelfieImage() {
+  if (state.selfieRemoved) return state.selfieRemoved;
+  if (state.selfieRemovalPromise) return state.selfieRemovalPromise;
+  const original = state.selfieOriginal;
+  if (!original) return null;
+  const removalPromise = (async () => {
+    const copy = new ImageData(new Uint8ClampedArray(original.data), original.width, original.height);
+    if (!(await removeBackground(copy)) || state.selfieOriginal !== original) return null;
+    state.selfieRemoved = copy;
+    return copy;
+  })();
+  state.selfieRemovalPromise = removalPromise;
+  removalPromise.catch(() => {
+    if (state.selfieRemovalPromise === removalPromise) state.selfieRemovalPromise = null;
+  });
+  return removalPromise;
+}
+
+// ML background removal: whites out low person-confidence pixels and marks
+// them transparent, which the squiggler skips. Returns false when the mask
+// looks untrustworthy (almost nobody or almost no background in frame).
+async function removeBackground(image) {
+  const mask = await personMask(image);
+  const { width, height, data } = image;
+  // Insurance against channel-order surprises: the subject sits in the
+  // center of a selfie, so the center must outscore the corners.
+  const at = (x, y) => mask[Math.floor(y) * width + Math.floor(x)];
+  const centerScore = at(width / 2, height / 2) + at(width / 2, height * 0.4) + at(width * 0.4, height / 2);
+  const cornerScore = at(2, 2) + at(width - 3, 2) + at(2, height * 0.3);
+  const person = (index) => (centerScore >= cornerScore ? mask[index] : 1 - mask[index]);
+
+  let kept = 0;
+  for (let index = 0; index < width * height; index += 1) {
+    if (person(index) >= 0.5) kept += 1;
+  }
+  const fraction = kept / (width * height);
+  if (fraction < 0.08 || fraction > 0.92) return false;
+
+  for (let index = 0; index < width * height; index += 1) {
+    if (person(index) >= 0.5) continue;
+    const i = index * 4;
+    data[i] = 255;
+    data[i + 1] = 255;
+    data[i + 2] = 255;
+    data[i + 3] = 0;
+  }
+  return true;
+}
 
 async function takeSelfie() {
   if (!cameraStream || cameraVideo.readyState < 2) {
@@ -1209,14 +1487,91 @@ async function takeSelfie() {
   const flash = $("#flash");
   flash.classList.add("snap");
   const image = captureFrame();
+  state.selfieOriginal = image;
+  state.selfieRemoved = null;
+  state.selfieRemovalPromise = null;
+  // Start removal during the shutter flash even when the toggle is off. The
+  // result is cached, making a later first tap use already-started work.
+  const removalPromise = removedSelfieImage();
+  removalPromise.catch(() => {}); // handled if/when the visitor enables it
   await wait(350);
   flash.classList.remove("snap");
+  let source = image;
+  if (removeBackgroundToggle.checked) {
+    try {
+      const removed = await removalPromise;
+      if (removed) source = removed;
+      else {
+        setRemoveBackgroundChecked(false);
+        showToast("Couldn't pick out the background — keeping the whole photo.", "error");
+      }
+    } catch (error) {
+      logLine("SELFIE", `background removal failed: ${error.message || error}`);
+      setRemoveBackgroundChecked(false);
+      showToast("Couldn't pick out the background — keeping the whole photo.", "error");
+    }
+  }
   snapButton.disabled = false;
-  applySquiggleSource(image, "selfie");
+  applySquiggleSource(source, "selfie");
 }
 
 snapButton.addEventListener("click", takeSelfie);
 $("#retakeButton").addEventListener("click", () => showView("selfie"));
+
+const SELFIE_SIZE_KEY = "smallPlotter.selfieSize";
+
+function setSelfieSize(size) {
+  state.selfieSize = size;
+  $("#cameraWrap").classList.toggle("portrait", size === "3:4");
+  for (const button of $$("#selfieSizeToggle button")) {
+    button.classList.toggle("active", button.dataset.size === size);
+  }
+  try { localStorage.setItem(SELFIE_SIZE_KEY, size); } catch { /* private mode */ }
+}
+
+for (const button of $$("#selfieSizeToggle button")) {
+  button.addEventListener("click", () => setSelfieSize(button.dataset.size));
+}
+
+setSelfieSize(localStorage.getItem(SELFIE_SIZE_KEY) === "square" ? "square" : "3:4");
+
+const removeBackgroundToggle = $("#removeBackground");
+removeBackgroundToggle.checked = localStorage.getItem(REMOVE_BG_KEY) === "1";
+
+function setRemoveBackgroundChecked(checked) {
+  removeBackgroundToggle.checked = checked;
+  try { localStorage.setItem(REMOVE_BG_KEY, checked ? "1" : "0"); } catch { /* private mode */ }
+}
+
+// Flipping the checkbox re-processes the selfie already on the canvas.
+removeBackgroundToggle.addEventListener("change", async () => {
+  setRemoveBackgroundChecked(removeBackgroundToggle.checked);
+  if (removeBackgroundToggle.checked) {
+    warmSegmenter().catch((error) => logLine("SELFIE", `segmenter warm-up failed: ${error.message || error}`));
+  }
+  const original = state.selfieOriginal;
+  if (!state.sourceImage || state.squigglePreset !== "selfie" || !original) return;
+  if (!removeBackgroundToggle.checked) {
+    setSquiggleSource(original);
+    regenerateSquiggle();
+    return;
+  }
+  try {
+    const removed = await removedSelfieImage();
+    if (state.selfieOriginal !== original || !removeBackgroundToggle.checked) return; // stale toggle
+    if (!removed) {
+      setRemoveBackgroundChecked(false);
+      showToast("Couldn't pick out the background — keeping the whole photo.", "error");
+      return;
+    }
+    setSquiggleSource(removed);
+    regenerateSquiggle();
+  } catch (error) {
+    logLine("SELFIE", `background removal failed: ${error.message || error}`);
+    setRemoveBackgroundChecked(false);
+    showToast("Couldn't pick out the background — keeping the whole photo.", "error");
+  }
+});
 
 /* ---------- premade pictures ---------- */
 
@@ -1874,12 +2229,16 @@ $("#drawingAreaReset").addEventListener("click", () => {
 });
 
 const selfieDefaultInputs = [
-  ["#defLines", "lines"], ["#defFreq", "freq"], ["#defAmp", "amp"],
+  ["#defLines", "lines"], ["#maxLines", "maxLines"],
+  ["#defAmp", "amp"], ["#maxAmp", "maxAmp"], ["#defFreq", "freq"],
   ["#defBright", "bright"], ["#defContrast", "contrast"], ["#defMod", "mod"],
+  ["#defSize", "size"],
 ];
 
 function populateSelfieDefaults() {
   const preset = getSelfiePreset();
+  $("#defLines").max = String(preset.maxLines);
+  $("#defAmp").max = String(preset.maxAmp);
   for (const [selector, key] of selfieDefaultInputs) $(selector).value = String(preset[key]);
 }
 

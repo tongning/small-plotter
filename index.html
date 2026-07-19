@@ -70,14 +70,17 @@
           <button class="test-button" id="selfieDefaultsReset" type="button">Reset</button>
         </div>
         <div class="selfie-defaults-grid">
-          <label>Lines<input id="defLines" class="number-input" type="number" min="10" max="60" step="1" /></label>
+          <label>Lines<input id="defLines" class="number-input" type="number" min="10" max="45" step="1" /></label>
+          <label>Max lines<input id="maxLines" class="number-input" type="number" min="10" max="60" step="1" /></label>
+          <label>Amplitude<input id="defAmp" class="number-input" type="number" min="0.1" max="1.5" step="0.1" /></label>
+          <label>Max amplitude<input id="maxAmp" class="number-input" type="number" min="0.1" max="3" step="0.1" /></label>
           <label>Frequency<input id="defFreq" class="number-input" type="number" min="20" max="100" step="1" /></label>
-          <label>Amplitude<input id="defAmp" class="number-input" type="number" min="0.1" max="3" step="0.1" /></label>
           <label>Brightness<input id="defBright" class="number-input" type="number" min="-100" max="100" step="1" /></label>
           <label>Contrast<input id="defContrast" class="number-input" type="number" min="-100" max="100" step="1" /></label>
           <label>Modulation<select id="defMod" class="mod-select"><option value="both">Both</option><option value="AM">AM</option><option value="FM">FM</option></select></label>
+          <label>Size %<input id="defSize" class="number-input" type="number" min="25" max="100" step="5" /></label>
         </div>
-        <p class="connection-note">Applied when a selfie is taken. Reset restores the factory values.</p>
+        <p class="connection-note">Applied when a selfie is taken. Defaults are limited by the maxima. Reset restores the factory values.</p>
       </section>
 
       <section class="admin-section">
@@ -127,7 +130,13 @@
           <label>Amplitude <input type="range" id="sqAmp" min="0.1" max="3" step="0.1" value="1.5" /><output id="sqAmpValue">1.5</output></label>
           <label>Brightness <input type="range" id="sqBright" min="-100" max="100" step="1" value="0" /><output id="sqBrightValue">0</output></label>
           <label>Contrast <input type="range" id="sqContrast" min="-100" max="100" step="1" value="0" /><output id="sqContrastValue">0</output></label>
+          <label>Size % <input type="range" id="sqSize" min="25" max="100" step="5" value="100" /><output id="sqSizeValue">100</output></label>
           <label>Modulation <select id="sqMod" class="mod-select"><option value="both" selected>Both</option><option value="AM">AM</option><option value="FM">FM</option></select><output></output></label>
+          <label class="toggle-row squiggle-bg-row hidden" id="removeBgRow" for="removeBackground">
+            <input id="removeBackground" type="checkbox" />
+            <span class="toggle-ui" aria-hidden="true"></span>
+            <span>Remove background</span>
+          </label>
           <div class="sq-reset-row"><button id="sqReset" type="button">↺ Reset settings</button></div>
         </div>
 
@@ -147,6 +156,7 @@
           <button data-drawing-tool="line" type="button" aria-pressed="false">╱ Line</button>
           <button data-drawing-tool="rectangle" type="button" aria-pressed="false">▭ Rectangle</button>
           <button data-drawing-tool="ellipse" type="button" aria-pressed="false">◯ Ellipse</button>
+          <button data-drawing-tool="fill" type="button" aria-pressed="false">▨ Fill</button>
           <button data-drawing-tool="eraser" type="button" aria-pressed="false">⌫ Eraser</button>
         </div>
 
@@ -168,6 +178,10 @@
       <section class="view hidden" id="viewSelfie">
         <div class="view-top">
           <button class="ghost" id="backFromSelfie" type="button">← Back</button>
+        </div>
+        <div class="selfie-size-toggle" id="selfieSizeToggle" role="group" aria-label="Frame shape">
+          <button type="button" data-size="3:4">3:4</button>
+          <button type="button" data-size="square">Square</button>
         </div>
         <div class="camera-wrap" id="cameraWrap">
           <video id="cameraVideo" autoplay playsinline muted></video>
