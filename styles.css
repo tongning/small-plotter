@@ -158,8 +158,12 @@ button.ghost:hover { background: #e8ebf2; }
 }
 
 .view { display: flex; flex-direction: column; align-items: center; gap: 14px; }
-.view-top { width: min(92vw, 64vh, 620px); display: flex; }
+.view-top { width: min(92vw, 64vh, 620px); display: flex; align-items: center; }
 .view-top .ghost { margin-left: -10px; }
+#importSvgButton { margin-left: auto; }
+.import-progress { margin: 6px 0 2px; color: var(--muted); font-size: 13px; text-align: center; }
+.import-progress.hidden { display: none; }
+.shortcut-help { width: min(92vw, 64vh, 620px); margin: 0; color: var(--muted); font-size: 12px; text-align: center; }
 
 /* ---------- splash ---------- */
 

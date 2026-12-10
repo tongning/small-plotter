@@ -1,0 +1,236 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Small plotter browser checks</title>
+<style>body{margin:0}iframe{width:100%;height:1100px;border:0}pre{white-space:pre-wrap;padding:16px;background:#eff8ef}</style>
+<pre id="results">Running…</pre>
+<iframe id="app" src="../index.html"></iframe>
+<script>
+const output = document.querySelector('#results');
+const results = [];
+if (new URLSearchParams(location.search).has('preview')) { output.style.display = 'none'; document.querySelector('#app').style.height = '1400px'; }
+function check(condition, message) { if (!condition) throw new Error(message); results.push('PASS ' + message); }
+document.querySelector('#app').onload = async ({ target }) => {
+  const w = target.contentWindow;
+  const evaluate = (code) => w.eval(code);
+  const svg = (body, attributes = '') => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" ${attributes}>${body}</svg>`;
+  const convert = (text) => w.PlotterSvg.importSvg(text, w.svgFillStrokes);
+  try {
+    check(!!w.document.querySelector('#goSvg') && !!w.document.querySelector('#importSvgButton')
+      && !!w.document.querySelector('[data-drawing-tool="select"]'), 'Import buttons and select tool initialize');
+    let paths = await convert(svg('<g transform="translate(10 20) scale(.5)" fill="none" stroke="red"><path d="M0 0 L100 100"/></g>'));
+    check(paths.length === 1 && paths[0].shape && !('color' in paths[0]), 'Inherited stroke imports as a monochrome shape stroke');
+    check(Math.abs(paths[0][0].x - .1) < .001 && Math.abs(paths[0][0].y - .2) < .001 && Math.abs(paths[0].at(-1).x - .6) < .001, 'Nested SVG transforms preserve position');
+    paths = await convert(svg('<path fill="none" stroke="blue" d="M0 0L10 0 m40 50 l10 0"/>'));
+    check(paths.length === 2 && paths[1][0].x === .5, 'Relative compound subpaths stay separate');
+    paths = await convert(svg('<path fill="red" fill-rule="evenodd" d="M0 0H100V100H0Z M25 25H75V75H25Z"/>'));
+    check(paths.length > 0 && paths.every(p => p.shape && !('color' in p)), 'Solid fills create monochrome hatch paths');
+    // The hole edge allows a 0.002 inset (~1px in the 480 raster): the
+    // raster fill deliberately overlaps its edge by up to ~0.7px (the
+    // skin overlap that joins the fill to its outline).
+    check(paths.every(path => path.slice(1).every((b, i) => {
+      const a = path[i], steps = Math.max(1, Math.ceil(Math.hypot(b.x-a.x, b.y-a.y)*960));
+      for (let j = 0; j <= steps; j++) {
+        const x = a.x+(b.x-a.x)*j/steps, y = a.y+(b.y-a.y)*j/steps;
+        if (x > .252 && x < .748 && y > .252 && y < .748) return false;
+      }
+      return true;
+    })), 'Even-odd fill holes remain empty along every hatch and connector');
+    // A 1-unit bar is 4.8px in the 480 raster: a filled area at this
+    // app's hatch spacing, not a traced ink line. It must import (hatch
+    // plus perimeter) and stay on the bar apart from skin overlap.
+    paths = await convert(svg('<path fill="red" d="M10 10H11V90H10Z"/>'));
+    check(paths.length >= 1 && paths.every(p => p.length > 1), 'Thin fill-only SVG artwork imports instead of being discarded');
+    check(paths.every(p => p.every(pt => pt.x >= .097 && pt.x <= .113)), 'Thin fill routing stays inside the shape');
+    paths = await convert('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 480"><path fill="black" fill-rule="evenodd" d="M50 50H250V250H50Z M53 53H247V247H53Z"/></svg>');
+    check(paths.length === 1 && paths[0].length < 20, 'Traced filled outlines become one compact centerline loop');
+    const outlineLength = paths[0].slice(1).reduce((sum,p,i) => sum + Math.hypot(p.x-paths[0][i].x,p.y-paths[0][i].y)*480,0);
+    check(outlineLength > 740 && outlineLength < 830, 'Traced outline is drawn once without hatch oscillations or duplicated contours');
+    // A solid fill's perimeter: one path whose every point lies on the
+    // rectangle's edges and which visits all four corners.
+    const nearPt = (p, x, y) => Math.abs(p.x - x) < 0.005 && Math.abs(p.y - y) < 0.005;
+    const onRectEdge = (p) => [Math.abs(p.x - .1), Math.abs(p.x - .3), Math.abs(p.y - .1), Math.abs(p.y - .3)].some(d => d < 0.002);
+    const isPerimeter = (p) => p.length > 4 && p.every(onRectEdge) && [[.1,.1],[.3,.1],[.3,.3],[.1,.3]].every(([x, y]) => p.some(pt => nearPt(pt, x, y)));
+    paths = await convert(svg('<rect x="10" y="10" width="20" height="20" fill="red"/>'));
+    check(paths.some(isPerimeter), 'A solid fill draws its outer perimeter');
+    check(paths.length >= 2, 'A solid fill hatches as well as drawing its perimeter');
+    paths = await convert(svg('<rect x="10" y="10" width="20" height="20" fill="red" stroke="blue"/>'));
+    check(paths.filter(isPerimeter).length === 1, 'A stroked fill does not add a second perimeter');
+    paths = await convert(svg('<style>.ink{stroke:#00a7b5;fill:none}</style><circle class="ink" cx="50" cy="50" r="20"/><g display="none"><path stroke="red" d="M0 0L50 50"/></g>'));
+    check(paths.length === 1, 'CSS-styled shapes import and hidden shapes are skipped');
+    paths = await convert('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><path stroke="red" d="M0 0L200 100" fill="none"/></svg>');
+    check(Math.abs(paths[0][0].y-.25)<.001 && Math.abs(paths[0].at(-1).y-.75)<.001, 'SVG without viewBox fits and centers with its aspect ratio');
+    paths = await convert(svg('<path fill="none" stroke="blue" d="M-50 50L150 50"/>'));
+    check(paths[0][0].x === 0 && paths[0].at(-1).x === 1, 'Out-of-bed paths are clipped');
+    paths = await convert(svg('<line x1="10" y1="50" x2="90" y2="50" stroke="black" stroke-width="2"/><rect x="40" y="30" width="20" height="40" fill="white"/>'));
+    check(paths.length === 2, 'Stroke behind a white fill is split and the white fill adds no ink');
+    check(paths.every(p => p.every(pt => !(pt.x > 0.4 && pt.x < 0.6 && Math.abs(pt.y - 0.5) < 0.02))), 'Stroke behind an opaque white fill is hidden');
+    check(paths[0].splitIds && paths[1].splitIds && paths[0].splitIds.some(id => paths[1].splitIds.includes(id)), 'Hidden-line split pieces share a split id');
+    paths = await convert(svg('<rect width="100" height="100" fill="white"/><path fill="none" stroke="black" d="M10 10L90 90"/>'));
+    check(paths.length === 1, 'A white background rect stays blank paper');
+    paths = await convert(svg('<line x1="10" y1="50" x2="90" y2="50" stroke="black" stroke-width="2"/><rect x="40" y="30" width="20" height="40" fill="red"/>'));
+    check(paths.length > 2, 'Opaque colored fill still hatches in the one pen');
+    check(paths.every(p => p.every(pt => !(pt.x > 0.4 && pt.x < 0.6 && Math.abs(pt.y - 0.5) < 0.02)) || p.length > 2), 'Stroke behind an opaque colored fill is hidden');
+    for (const [body, label] of [
+      ['<defs><linearGradient id="g"><stop stop-color="red"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/>', 'Unsupported gradients report an error'],
+      ['<path fill="none" stroke="red" stroke-dasharray="2 2" d="M0 0L100 100"/>', 'Dashed paths report an error'],
+      ['<image href="x.png" width="10" height="10"/>', 'Embedded images report an error']
+    ]) {
+      let rejected = false;
+      try { await convert(svg(body)); } catch { rejected = true; }
+      check(rejected, label);
+    }
+    paths = await convert(svg('<text x="0" y="20">Hi</text><path fill="none" stroke="red" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths.skippedText === 1, 'Text elements are ignored instead of rejecting the import');
+    {
+      let rejected = false;
+      try { await convert(svg('<text x="0" y="20">Hi</text>')); } catch { rejected = true; }
+      check(rejected, 'Text-only SVG still reports no plottable paths');
+    }
+    paths = await convert(svg('<script>parent.hacked=true<\/script><path onload="parent.hacked=true" stroke="red" fill="none" d="M0 0L100 100"/>'));
+    check(!w.hacked && !w.document.querySelector('iframe'), 'Imported script and event attributes never execute; temporary frame is removed');
+
+    // Complex fixture: ring + comb + thin fill, all in the one pen.
+    const complexSvg = await (await fetch('fixtures/complex-fill.svg')).text();
+    paths = await convert(complexSvg);
+    check(paths.length > 2, 'Complex filled SVG imports');
+    evaluate('state.strokes = []; render(); updateUi();');
+    await w.importSvgText(complexSvg, 'complex-fill.svg', { additive: true });
+    let gcode = w.generateGcode();
+    check(!/^T\d/m.test(gcode), 'Imported job has no tool changes');
+    const coords = [...gcode.matchAll(/^[G][01] X(-?[\d.]+) Y(-?[\d.]+)/gm)].map(m => [Number(m[1]), Number(m[2])]);
+    check(coords.length > 0 && coords.every(([x, y]) => x >= 0 && x <= 118 && y >= 0 && y <= 118), 'Imported job coordinates stay on the bed');
+
+    // Group/split persistence through save serialization, clones, eraser.
+    check(evaluate('serializeStrokes(deserializeStrokes(serializeStrokes(state.strokes))).every((s, i) => s.group === serializeStrokes(state.strokes)[i].group)'),
+      'Import group survives gallery serialization round trip');
+    check(evaluate('cloneStrokes(state.strokes)[0].group === state.strokes[0].group'), 'Undo clones retain the import group');
+    check(evaluate('eraseStrokeAt(state.strokes[0], state.strokes[0][0]).every(piece => piece.group === state.strokes[0].group)'),
+      'Eraser fragments stay in the import group');
+
+    // File upload: additive, selected, full-bed; second import collages.
+    evaluate('state.strokes = []; state.undoStack = []; state.redoStack = []; clearSelection(); render(); updateUi();');
+    const fileInput = w.document.querySelector('#svgFile');
+    const transfer = new w.DataTransfer();
+    transfer.items.add(new w.File([svg('<path fill="none" stroke="red" d="M10 10L90 90"/><rect x="70" y="10" width="1" height="80" fill="blue"/>')], 'thin.svg', {type:'image/svg+xml'}));
+    fileInput.files = transfer.files;
+    await new Promise((resolve) => {
+      const observer = new w.MutationObserver(() => {
+        if (!w.document.querySelector('#importSvgButton').disabled) { observer.disconnect(); resolve(); }
+      });
+      observer.observe(w.document.querySelector('#importProgress'), {childList:true,subtree:true,attributes:true});
+      fileInput.dispatchEvent(new w.Event('change', {bubbles:true}));
+    });
+    check(evaluate('state.strokes.length') >= 3, 'File upload imports the diagonal (split by the bar) plus the thin fill');
+    check(w.document.querySelector('#viewDraw').classList.contains('hidden') === false, 'Successful SVG import opens drawing view');
+    check(evaluate('state.drawingTool') === 'select' && evaluate('state.selection.length') === evaluate('state.strokes.length'),
+      'New import is selected with the select tool');
+    const firstCount = evaluate('state.strokes.length');
+    const firstStrokes = evaluate('JSON.stringify(state.strokes)');
+    await w.importSvgText(svg('<rect x="10" y="10" width="80" height="80" fill="none" stroke="green"/>'), 'second.svg', { additive: true });
+    check(evaluate('state.strokes.length') > firstCount, 'Second SVG import adds on top instead of clearing the pane');
+    check(evaluate('JSON.stringify(state.strokes.slice(0, ' + firstCount + '))') === firstStrokes, 'Second import leaves the first import untouched');
+    check(evaluate('state.strokes.slice(' + firstCount + ').every(s => typeof s.group === "string")'), 'Imported strokes carry one shared group id');
+    const addedGroup = evaluate('state.strokes[state.strokes.length - 1].group');
+    const addedBox = evaluate('groupBBox(state.selection)');
+    check(addedBox.maxX - addedBox.minX > 0.99 && addedBox.maxY - addedBox.minY > 0.99, 'Every import lands full-bed, stacked on top of the last');
+    // Corner resize scales about the opposite corner, then drag moves it.
+    w.beginSelectDrag({ x: addedBox.maxX, y: addedBox.maxY }, 'se');
+    w.updateSelectDrag({ x: addedBox.maxX - 0.2, y: addedBox.maxY - 0.2 });
+    w.endSelectDrag();
+    const resizedBox = evaluate('groupBBox(state.selection)');
+    check(Math.abs(resizedBox.maxX - 0.8) < 0.01 && Math.abs(resizedBox.maxY - 0.8) < 0.01 && Math.abs(resizedBox.minX - addedBox.minX) < 0.001,
+      'Corner resize scales the import about the opposite corner');
+    const beforeMove = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    const beforeFirst = evaluate('JSON.stringify(state.strokes[0])');
+    w.beginSelectDrag({ x: 0.4, y: 0.4 }, null);
+    w.updateSelectDrag({ x: 0.5, y: 0.45 });
+    w.endSelectDrag();
+    const moved = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    check(Math.abs(moved[0].x - beforeMove[0].x - 0.1) < 0.001 && Math.abs(moved[0].y - beforeMove[0].y - 0.05) < 0.001,
+      'Select drag moves the whole import by the pointer delta');
+    check(evaluate('JSON.stringify(state.strokes[0])') === beforeFirst, 'Moving one import leaves the other import untouched');
+    w.undo();
+    const undoneBox = evaluate('groupBBox(state.strokes.filter(s => s.group === "' + addedGroup + '"))');
+    check(Math.abs(undoneBox.minX - resizedBox.minX) < 0.001 && Math.abs(undoneBox.maxX - resizedBox.maxX) < 0.001,
+      'Undo restores the import after a move');
+    const undoDepth = evaluate('state.undoStack.length');
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes.filter(s => s.group === "' + addedGroup + '"))');
+    w.beginSelectDrag({ x: 0.4, y: 0.4 }, null);
+    w.endSelectDrag();
+    check(evaluate('state.undoStack.length') === undoDepth, 'A select click without a drag pushes no undo entry');
+    // Nudge and delete.
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes.filter(s => s.group === "' + addedGroup + '"))');
+    const beforeNudge = evaluate('groupBBox(state.selection).minX');
+    w.nudgeSelection(2, 0);
+    check(Math.abs(evaluate('groupBBox(state.selection).minX') - beforeNudge - 2 / 118) < 0.001, 'Arrow-key nudge moves the import by millimetres');
+    w.deleteSelection();
+    check(evaluate('state.strokes.every(s => s.group !== "' + addedGroup + '")'), 'Delete removes the selected import');
+    w.undo();
+    check(evaluate('state.strokes.some(s => s.group === "' + addedGroup + '")'), 'Undo restores the deleted import');
+    // Rotation about the box centre; Shift snaps to 15 degrees.
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes.filter(s => s.group === "' + addedGroup + '"))');
+    const rotBox = evaluate('groupBBox(state.selection)');
+    const pcx = (rotBox.minX + rotBox.maxX) / 2, pcy = (rotBox.minY + rotBox.maxY) / 2;
+    const beforeRot = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    const rotPt = (x, y, deg) => {
+      const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+      const ox = x - pcx, oy = y - pcy;
+      return [pcx + ox * c - oy * s, pcy + ox * s + oy * c];
+    };
+    const rotStart = { x: pcx, y: pcy - 0.3 };
+    const rot20 = { x: pcx + 0.3 * Math.cos(-70 * Math.PI / 180), y: pcy + 0.3 * Math.sin(-70 * Math.PI / 180) };
+    w.beginSelectDrag(rotStart, 'rotate');
+    w.updateSelectDrag(rot20);
+    w.endSelectDrag();
+    const rotated = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    const exp20 = rotPt(beforeRot[0].x, beforeRot[0].y, 20);
+    check(Math.abs(rotated[0].x - exp20[0]) < 0.01 && Math.abs(rotated[0].y - exp20[1]) < 0.01,
+      'Rotate handle spins the import about its centre by the dragged angle');
+    gcode = w.generateGcode();
+    const rxs = [...gcode.matchAll(/X(-?[\d.]+)/g)].map(m => Number(m[1]));
+    const rys = [...gcode.matchAll(/Y(-?[\d.]+)/g)].map(m => Number(m[1]));
+    check(rxs.length > 0 && rxs.every(x => x >= 0 && x <= 118) && rys.every(y => y >= 0 && y <= 118),
+      'A rotated import still generates G-code clipped to the bed');
+    w.undo();
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes.filter(s => s.group === "' + addedGroup + '"))');
+    w.beginSelectDrag(rotStart, 'rotate');
+    w.updateSelectDrag(rot20, true);
+    w.endSelectDrag();
+    const snapped = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    const exp15 = rotPt(beforeRot[0].x, beforeRot[0].y, 15);
+    check(Math.abs(snapped[0].x - exp15[0]) < 0.01 && Math.abs(snapped[0].y - exp15[1]) < 0.01,
+      'Holding Shift while rotating snaps to the nearest 15 degrees');
+    w.undo();
+
+    // G-code: nearest-neighbour order, nearer-end entry, bed clipping.
+    evaluate(`state.strokes = [
+      Object.assign([{x:.1,y:.1},{x:.2,y:.1}], {shape:true}),
+      Object.assign([{x:.9,y:.9},{x:.95,y:.9}], {shape:true}),
+      Object.assign([{x:.3,y:.1},{x:.25,y:.1}], {shape:true}),
+    ]; clearSelection(); render(); updateUi();`);
+    gcode = w.generateGcode();
+    const travels = [...gcode.matchAll(/^G0 X([\d.]+) Y([\d.]+)/gm)].map(m => [Number(m[1]), Number(m[2])]);
+    // First stroke as-is (11.8, 106.2), then the nearby third stroke
+    // entered from its nearer end (29.5, 106.2), then the far one.
+    check(travels.length === 3 && Math.abs(travels[0][0] - 11.8) < .01
+      && Math.abs(travels[1][0] - 29.5) < .01 && Math.abs(travels[2][0] - 106.2) < .01,
+      'G-code orders strokes by nearest neighbour and enters from the nearer end: ' + JSON.stringify(travels));
+    evaluate(`state.strokes = [Object.assign([{x:-.5,y:.5},{x:.5,y:.5}], {shape:true})]; render(); updateUi();`);
+    gcode = w.generateGcode();
+    check(/^G0 X0 Y59/m.test(gcode) && !/X-/.test(gcode), 'Off-bed stroke parts are clipped out of the job');
+
+    // Wide SVG fits the bed width and centres vertically.
+    await w.importSvgText('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 20"><rect x="0" y="0" width="100" height="20" fill="none" stroke="black"/></svg>', 'wide.svg');
+    const wideBox = evaluate('groupBBox(state.strokes)');
+    check(Math.abs(wideBox.minX) < .01 && Math.abs(wideBox.maxX - 1) < .01
+      && Math.abs((wideBox.minY + wideBox.maxY) / 2 - .5) < .01 && wideBox.maxY - wideBox.minY < .25,
+      'Wide SVG fits full width with aspect preserved');
+
+    output.textContent = results.join('\n');
+    document.body.dataset.testResult = 'passed';
+  } catch (error) {
+    output.textContent = results.join('\n') + '\nFAIL ' + error.stack;
+    document.body.dataset.testResult = 'failed';
+  }
+};
+</script>

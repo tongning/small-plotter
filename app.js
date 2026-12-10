@@ -12,6 +12,8 @@ const DEFAULT_SQUIGGLE_LIMITS = { lines: 60, amp: 3 };
 const SELFIE_SQUIGGLE_LIMITS = { lines: 45, amp: 1.5 };
 const FILL_RASTER = 480; // px; offscreen raster the fill tool flood-fills
 const FILL_SPACING = 10; // px between hatch lines on that raster (~2.5mm on the default bed)
+const FILL_EDGE_GAP = -0.5; // px along an imported fill's hatch line between its endpoint and the shape edge: negative extends past the edge, into the outline (skin overlap)
+const FILL_CONNECT_MAX = 4 * FILL_SPACING; // px along the boundary an imported fill's hatch connector may run before the pen lifts instead
 const PLOT_FILENAME = "small-plotter.gcode";
 const SAVED_DRAWINGS_KEY = "smallPlotter.savedDrawings.v1";
 const APP_SETTINGS_KEY = "smallPlotter.settings.v1";
@@ -38,6 +40,10 @@ const state = {
   galleryDrawing: null,
   galleryCopyDirty: false,
   premadeSource: null,
+  selection: [], // strokes currently selected with the select tool
+  selectDrag: null, // in-progress move/resize/rotate drag, or null
+  groupFrames: {}, // per-group selection-box frame {angle, cxMm, cyMm, wMm, hMm}, so the box stays rotated with the group
+  importSeq: 0, // counts imports, for unique group ids
   galleryDrawings: [],
   galleryDeleteMode: false,
   adminUnlocked: false,
@@ -187,6 +193,8 @@ function cloneStroke(stroke) {
   const copy = stroke.map((point) => ({ x: point.x, y: point.y }));
   if (stroke.shape) copy.shape = true;
   if (stroke.squiggle) copy.squiggle = true;
+  if (stroke.group) copy.group = stroke.group;
+  if (stroke.splitIds) copy.splitIds = [...stroke.splitIds];
   return copy;
 }
 
@@ -198,6 +206,8 @@ function serializeStrokes(strokes) {
   return strokes.map((stroke) => ({
     points: stroke.map((point) => ({ x: point.x, y: point.y })),
     shape: Boolean(stroke.shape),
+    ...(stroke.group ? { group: stroke.group } : {}),
+    ...(Array.isArray(stroke.splitIds) && stroke.splitIds.length ? { splitIds: [...stroke.splitIds] } : {}),
   }));
 }
 
@@ -206,6 +216,11 @@ function deserializeStrokes(strokes) {
   return strokes.map((savedStroke) => {
     const stroke = (savedStroke.points || []).map((point) => ({ x: Number(point.x), y: Number(point.y) }));
     if (savedStroke.shape) stroke.shape = true;
+    if (typeof savedStroke.group === "string" && savedStroke.group) stroke.group = savedStroke.group;
+    if (Array.isArray(savedStroke.splitIds)) {
+      const ids = savedStroke.splitIds.filter((id) => typeof id === "string");
+      if (ids.length) stroke.splitIds = ids;
+    }
     return stroke;
   }).filter((stroke) => stroke.length > 0);
 }
@@ -294,6 +309,64 @@ function render() {
   ctx.clearRect(0, 0, state.canvasSize, state.canvasSize);
   state.strokes.forEach((stroke) => drawStroke(stroke));
   if (state.activeStroke) drawStroke(state.activeStroke);
+  // Selection box with resize handles, like an image in a doc. The box
+  // is drawn in the group's own frame, so it turns with the group when
+  // the group is rotated instead of staying upright.
+  const geom = selectionGeometry();
+  if (geom) {
+    ctx.save();
+    ctx.strokeStyle = "#2563eb";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    geom.corners.forEach((corner, index) => {
+      if (index === 0) ctx.moveTo(corner.x, corner.y);
+      else ctx.lineTo(corner.x, corner.y);
+    });
+    ctx.closePath();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const handle of geom.handles) {
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(handle.x - 5, handle.y - 5, 10, 10);
+      ctx.strokeRect(handle.x - 5, handle.y - 5, 10, 10);
+    }
+    // Rotation handle: a circle joined to the box by a line, with a
+    // curved arrow inside it.
+    const rot = geom.rotation;
+    if (rot) {
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(rot.edgeX, rot.edgeY);
+      ctx.lineTo(rot.x, rot.y);
+      ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(rot.x, rot.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // 270-degree clockwise arc, with an arrowhead at its end.
+      const r = 3.2, a0 = Math.PI * 0.5, a1 = Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(rot.x, rot.y, r, a0, a1);
+      ctx.stroke();
+      const ex = rot.x + r * Math.cos(a1), ey = rot.y + r * Math.sin(a1);
+      const tx = -Math.sin(a1), ty = Math.cos(a1);
+      const bx = ex - tx * 3, by = ey - ty * 3;
+      const px = -ty, py = tx;
+      ctx.fillStyle = "#2563eb";
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(bx + px * 1.8, by + py * 1.8);
+      ctx.lineTo(bx - px * 1.8, by - py * 1.8);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
 }
 
 function updateUi() {
@@ -311,6 +384,7 @@ function updateUi() {
   saveDrawingButton.disabled = readonly || !hasStrokes;
   saveDrawingButton.classList.toggle("hidden", readonly);
   $("#drawingTools").classList.toggle("hidden", readonly);
+  $(".shortcut-help").classList.toggle("hidden", readonly);
   $(".canvas-actions").classList.toggle("hidden", readonly);
   plottingBed.classList.toggle("readonly", readonly);
   // Squiggle jobs carry thousands of points; only build the preview text
@@ -336,6 +410,140 @@ function plotReadyStroke(stroke) {
   return stroke.squiggle || stroke.shape ? simplifyStroke(stroke, 0.0004) : smoothStroke(stroke);
 }
 
+// A split id marks pieces cut from one line by clipping or erasing: the
+// gap between them is occluded, off the bed, or erased. The prefix keeps
+// each cutter's ids distinct from the importer's "hlr-" ids. The job
+// lifts between every stroke anyway, so the ids are bookkeeping that
+// keeps the pieces' relationship through undo, erasing and saves.
+let splitSeq = 0;
+function tagSplitPieces(pieces, prefix) {
+  if (pieces.length < 2) return pieces;
+  const id = `${prefix}-${++splitSeq}`;
+  for (const piece of pieces) {
+    if (!piece.splitIds) piece.splitIds = [];
+    piece.splitIds.push(id);
+  }
+  return pieces;
+}
+
+// Order strokes greedily by proximity so travel moves stay short:
+// starting from the first stroke in the original order, repeatedly take
+// the remaining stroke whose start or end is closest to the pen. An
+// imported SVG can carry thousands of paths in document order, which
+// would otherwise send the pen jumping across the bed between them.
+// Returns a new array; the input and its strokes are not modified.
+// Reversal is left to the caller, which reverses a stroke when its end
+// faces the pen; this function assumes the stroke is drawn from its
+// nearer end, so the pen ends at the far end.
+function orderByNearestNeighbour(strokes) {
+  const drawable = strokes.filter((stroke) => stroke.length > 0);
+  if (drawable.length <= 1) return drawable.slice();
+  const entries = drawable.map((stroke) => ({
+    stroke,
+    start: plotPoint(stroke[0]),
+    end: plotPoint(stroke[stroke.length - 1]),
+    used: false,
+  }));
+  // Spatial bucket grid over the endpoints. Scanning every remaining
+  // stroke for each pick is O(S^2) — far too slow for a big import.
+  // Buckets keep the same greedy rule — always the nearest unused
+  // endpoint — but the search only visits cells near the pen. Rings
+  // expand until the next ring's closest possible point is farther
+  // than the best already found, so the pick is still the exact
+  // nearest neighbour, not an approximation.
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const e of entries) {
+    for (const p of [e.start, e.end]) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+  }
+  const side = Math.max(2, Math.min(256, Math.ceil(Math.sqrt(entries.length * 2))));
+  const cell = Math.max((maxX - minX) / side, (maxY - minY) / side, 1e-9);
+  const cols = Math.max(1, Math.ceil((maxX - minX) / cell) + 1);
+  const rows = Math.max(1, Math.ceil((maxY - minY) / cell) + 1);
+  const buckets = new Map();
+  const cellOf = (p) => ({
+    cx: Math.max(0, Math.min(cols - 1, Math.floor((p.x - minX) / cell))),
+    cy: Math.max(0, Math.min(rows - 1, Math.floor((p.y - minY) / cell))),
+  });
+  entries.forEach((e, i) => {
+    for (const key of new Set([cellOf(e.start), cellOf(e.end)].map((c) => c.cy * cols + c.cx))) {
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(i);
+    }
+  });
+  const ordered = [];
+  // First stroke: no known pen position, keep the original order.
+  let current = entries[0];
+  current.used = true;
+  ordered.push(current.stroke);
+  let pen = current.end;
+  let remaining = entries.length - 1;
+  while (remaining > 0) {
+    const penCell = cellOf(pen);
+    let best = null;
+    let bestDistance = Infinity;
+    let bestFromStart = true;
+    // Examine rings around the pen cell. A cell at Chebyshev distance k
+    // can hold a point no closer than (k-1)*cell, so once the best found
+    // beats that bound for the next ring, no farther cell can win.
+    for (let ring = 0; ; ring++) {
+      for (let cy = penCell.cy - ring; cy <= penCell.cy + ring; cy++) {
+        if (cy < 0 || cy >= rows) continue;
+        for (let cx = penCell.cx - ring; cx <= penCell.cx + ring; cx++) {
+          if (cx < 0 || cx >= cols) continue;
+          if (Math.max(Math.abs(cx - penCell.cx), Math.abs(cy - penCell.cy)) !== ring) continue;
+          const bucket = buckets.get(cy * cols + cx);
+          if (!bucket) continue;
+          for (const i of bucket) {
+            const e = entries[i];
+            if (e.used) continue;
+            const toStart = distance(pen, e.start);
+            if (toStart < bestDistance) { bestDistance = toStart; best = e; bestFromStart = true; }
+            const toEnd = distance(pen, e.end);
+            if (toEnd < bestDistance) { bestDistance = toEnd; best = e; bestFromStart = false; }
+          }
+        }
+      }
+      if (best && bestDistance <= ring * cell) break;
+      if (ring > cols + rows) break; // unreachable: a best always exists while remaining > 0
+    }
+    current = best;
+    current.used = true;
+    ordered.push(current.stroke);
+    remaining--;
+    // The caller draws from the nearer end, so the pen ends at the far end.
+    // (On a tie the caller draws from the start, matching the <= here.)
+    pen = bestFromStart ? current.end : current.start;
+  }
+  return ordered;
+}
+
+// A select drag may hang an import partly off the bed; only the on-bed
+// part plots. Clip each stroke to the [0,1] bed (a one-point tap passes
+// through when it is on the bed and is dropped when it is off it) and
+// copy the stroke's flags onto each piece, so the job never gets
+// negative or beyond-bed coordinates.
+function clipStrokeToBed(stroke) {
+  if (stroke.length === 1) {
+    const p = stroke[0];
+    return p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 ? [stroke] : [];
+  }
+  const pieces = PlotterSvg.clipPolyline(stroke).map((piece) => {
+    if (stroke.shape) piece.shape = true;
+    if (stroke.squiggle) piece.squiggle = true;
+    if (stroke.group) piece.group = stroke.group;
+    if (stroke.splitIds) piece.splitIds = [...stroke.splitIds];
+    return piece;
+  });
+  // A stroke the bed clips into pieces leaves an off-bed gap between
+  // them; tag the pieces so the relationship survives the clip.
+  return tagSplitPieces(pieces, "bed");
+}
+
 function generateGcode() {
   const { width, height } = dimensions();
   const { draw, travel } = feeds();
@@ -349,12 +557,21 @@ function generateGcode() {
     ...JOB_START,
   ];
 
+  // Order strokes by proximity so the pen travels to the nearest
+  // remaining stroke instead of jumping across the bed in import order,
+  // and crop off-bed parts here, not on the canvas: the canvas keeps
+  // the whole import (so it can be dragged back), the job only plots
+  // what is on the paper. Neither reorders the editable canvas strokes.
+  const clippedStrokes = orderByNearestNeighbour(state.strokes).flatMap(clipStrokeToBed);
+
   let penPosition = null;
-  state.strokes.forEach((originalStroke, index) => {
+  clippedStrokes.forEach((originalStroke, index) => {
     let stroke = plotReadyStroke(originalStroke);
-    // Squiggle lines plot serpentine-style: start each line at whichever end
-    // is nearer the pen, instead of always travelling back to the same edge.
-    if (originalStroke.squiggle && penPosition && stroke.length > 1) {
+    // Start each stroke at whichever end is nearer the pen, instead of
+    // always travelling back to the same edge. Squiggle lines already
+    // plotted serpentine-style; now every stroke does, which is what
+    // makes the nearest-neighbour ordering above pay off.
+    if (penPosition && stroke.length > 1) {
       const toStart = distance(penPosition, plotPoint(stroke[0]));
       const toEnd = distance(penPosition, plotPoint(stroke[stroke.length - 1]));
       if (toEnd < toStart) stroke = stroke.slice().reverse();
@@ -759,9 +976,31 @@ function downloadGcode() {
 /* ---------- freehand input ---------- */
 
 function snapshot() {
-  state.undoStack.push(state.strokes.slice());
+  // A shallow slice is enough while strokes are only added or removed,
+  // but a select drag rewrites an import's points in place, which would
+  // mutate a shallow entry sharing those strokes. Once an import is on
+  // the pane, snapshot deep (captureUndoState) instead.
+  state.undoStack.push(state.strokes.some((stroke) => stroke.group) ? captureUndoState() : state.strokes.slice());
   if (state.undoStack.length > 50) state.undoStack.shift();
   state.redoStack = [];
+}
+
+// Undo entries are usually plain stroke arrays. Deep entries also carry
+// the per-group selection-box frames, so undoing a rotate restores the
+// box angle along with the strokes.
+function captureUndoState() {
+  const frames = {};
+  for (const [group, frame] of Object.entries(state.groupFrames)) frames[group] = { ...frame };
+  return { strokes: cloneStrokes(state.strokes), frames };
+}
+
+function restoreUndoState(entry) {
+  if (Array.isArray(entry)) { state.strokes = entry; return; }
+  state.strokes = entry.strokes;
+  if (entry.frames) {
+    state.groupFrames = {};
+    for (const [group, frame] of Object.entries(entry.frames)) state.groupFrames[group] = { ...frame };
+  }
 }
 
 function markGalleryCopyEdited() {
@@ -769,6 +1008,471 @@ function markGalleryCopyEdited() {
   state.galleryCopyDirty = true;
   logLine("GALLERY", `working copy of ${state.galleryDrawing.id} changed; source drawing will not be updated`);
 }
+
+/* ---------- select tool: move/resize/rotate imported SVG groups ---------- */
+
+// Each import tags its strokes with one group id, so the select tool can
+// grab the whole import as one object, like an image in a doc.
+function nextGroupId() {
+  state.importSeq += 1;
+  return `import-${Date.now().toString(36)}-${state.importSeq}`;
+}
+
+function groupBBox(strokes) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const stroke of strokes) for (const point of stroke) {
+    if (point.x < minX) minX = point.x;
+    if (point.x > maxX) maxX = point.x;
+    if (point.y < minY) minY = point.y;
+    if (point.y > maxY) maxY = point.y;
+  }
+  if (!Number.isFinite(minX)) return null;
+  return { minX, minY, maxX, maxY };
+}
+
+// The live selection, pruned to strokes still on the pane (undo/redo and
+// loads replace state.strokes, which would leave stale references).
+function selectionStrokes() {
+  state.selection = state.selection.filter((stroke) => state.strokes.includes(stroke));
+  return state.selection;
+}
+
+function clearSelection() {
+  state.selection = [];
+  state.selectDrag = null;
+}
+
+function selectStrokes(strokes) {
+  state.selection = strokes.filter((stroke) => state.strokes.includes(stroke));
+  state.selectDrag = null;
+  render();
+}
+
+function groupOf(stroke) {
+  return stroke.group ? state.strokes.filter((other) => other.group === stroke.group) : [stroke];
+}
+
+// Undo needs a deep copy here: a move/resize rewrites the selected
+// strokes' points in place, so a shallow slice would be mutated along
+// with the live strokes. The entry also carries the per-group
+// selection-box frames (captureUndoState), so undoing a rotate restores
+// the box angle too.
+function snapshotDeep() {
+  state.undoStack.push(captureUndoState());
+  if (state.undoStack.length > 50) state.undoStack.shift();
+  state.redoStack = [];
+}
+
+function distanceToStroke(point, stroke) {
+  let best = Infinity;
+  for (let i = 0; i < stroke.length; i++) {
+    const a = stroke[i];
+    const b = stroke[i + 1] || a;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq ? Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lenSq)) : 0;
+    const dist = Math.hypot(point.x - (a.x + dx * t), point.y - (a.y + dy * t));
+    if (dist < best) best = dist;
+  }
+  return best;
+}
+
+// Selection grabs imported SVG paths: freehand strokes and shapes are
+// not objects to move around. Ungrouped strokes on top are skipped, so
+// clicking through a scribble onto an import still selects the group
+// underneath.
+function selectableStrokeAt(point) {
+  const threshold = 0.015;
+  for (let i = state.strokes.length - 1; i >= 0; i--) {
+    const stroke = state.strokes[i];
+    if (!stroke.group || !stroke.group.startsWith("import-")) continue;
+    if (distanceToStroke(point, stroke) <= threshold) return stroke;
+  }
+  return null;
+}
+
+// The selection's rotation, in radians: the live angle while a drag is
+// in progress, otherwise the angle stored for the selected group
+// (0 when the group was never rotated).
+function selectionAngle() {
+  const drag = state.selectDrag;
+  if (drag && drag.frame) return drag.frame.angle;
+  const strokes = selectionStrokes();
+  const group = strokes.length ? strokes[0].group : null;
+  const frame = group ? state.groupFrames[group] : null;
+  return frame ? frame.angle : 0;
+}
+
+// The selection box in the group's own frame, PowerPoint-style: the
+// frame stored for the group (its angle, centre, and size in mm),
+// projected to screen pixels. A group with no frame is unrotated and
+// its box is the axis-aligned bounds of its strokes. While a drag is
+// in progress the drag's live frame is used, so the box turns, moves,
+// and grows with the group as it is dragged. The frame is stored
+// explicitly (rather than derived from the points) because a move
+// after a rotation leaves the points alone unable to say where the
+// box's centre went.
+function selectionGeometry() {
+  const strokes = selectionStrokes();
+  if (!strokes.length) return null;
+  const { width, height } = dimensions();
+  const box = groupBBox(strokes);
+  if (!box) return null;
+  const drag = state.selectDrag;
+  let frame = drag && drag.frame ? drag.frame : null;
+  if (!frame) {
+    const group = strokes[0].group;
+    frame = group ? state.groupFrames[group] : null;
+  }
+  let cxMm, cyMm, wMm, hMm, angle;
+  if (frame) {
+    ({ cxMm, cyMm, wMm, hMm, angle } = frame);
+  } else {
+    cxMm = ((box.minX + box.maxX) / 2) * width;
+    cyMm = ((box.minY + box.maxY) / 2) * height;
+    wMm = (box.maxX - box.minX) * width;
+    hMm = (box.maxY - box.minY) * height;
+    angle = 0;
+  }
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  // Local (u, v) in mm relative to the centre -> screen pixels. The
+  // canvas is square and strokes render at normalized coordinates, so
+  // the projection is a plain scale by the canvas size.
+  const toScreen = (u, v) => ({
+    x: (cxMm + u * cos - v * sin) / width * state.canvasSize,
+    y: (cyMm + u * sin + v * cos) / height * state.canvasSize,
+  });
+  const hw = wMm / 2, hh = hMm / 2;
+  const handles = [
+    { id: "nw", ...toScreen(-hw, -hh) },
+    { id: "n", ...toScreen(0, -hh) },
+    { id: "ne", ...toScreen(hw, -hh) },
+    { id: "e", ...toScreen(hw, 0) },
+    { id: "se", ...toScreen(hw, hh) },
+    { id: "s", ...toScreen(0, hh) },
+    { id: "sw", ...toScreen(-hw, hh) },
+    { id: "w", ...toScreen(-hw, 0) },
+  ];
+  const corners = [handles[0], handles[2], handles[4], handles[6]];
+  const topY = Math.min(...corners.map((c) => c.y));
+  const bottomY = Math.max(...corners.map((c) => c.y));
+  // The handle sits 24 px beyond the top edge in the box's own frame,
+  // flipping below the box when there is no room above it on the bed.
+  const above = topY >= 32;
+  // 24 screen px along the box's local up-axis, in mm.
+  const offMm = 24 * height / Math.max(1, state.canvasSize);
+  const edge = above ? handles[1] : handles[5];
+  const rot = above ? toScreen(0, -hh - offMm) : toScreen(0, hh + offMm);
+  return {
+    box, angle, cxMm, cyMm, wMm, hMm,
+    centre: toScreen(0, 0),
+    handles, corners,
+    rotation: { id: "rotate", x: rot.x, y: rot.y, edgeX: edge.x, edgeY: edge.y },
+  };
+}
+
+// Selection handles in canvas pixels: corners scale both axes, edges one.
+// Their positions follow the rotated box, so a rotated group keeps its
+// handles on its own corners and edges.
+function selectionHandles() {
+  const geom = selectionGeometry();
+  return geom ? geom.handles : [];
+}
+
+// Rotation handle, PowerPoint-style: a circle beyond the top edge of the
+// selection (in the box's own frame), joined to it by a short line.
+// Dragging it rotates the group about the centre of its bounding box.
+function rotationHandle() {
+  const geom = selectionGeometry();
+  return geom ? geom.rotation : null;
+}
+
+function handleAt(screenPoint) {
+  const rot = rotationHandle();
+  if (rot && Math.abs(screenPoint.x - rot.x) <= 9 && Math.abs(screenPoint.y - rot.y) <= 9) return "rotate";
+  for (const handle of selectionHandles()) {
+    if (Math.abs(screenPoint.x - handle.x) <= 8 && Math.abs(screenPoint.y - handle.y) <= 8) return handle.id;
+  }
+  return null;
+}
+
+// Resize cursors follow the handle's outward direction on screen, so a
+// rotated handle still points the way it resizes.
+function handleCursor(handle) {
+  if (handle === "rotate") return "grab";
+  const geom = selectionGeometry();
+  if (!geom) return "move";
+  const pos = geom.handles.find((h) => h.id === handle);
+  if (!pos) return "move";
+  const deg = (Math.atan2(pos.y - geom.centre.y, pos.x - geom.centre.x) * 180 / Math.PI + 360) % 180;
+  if (deg < 22.5 || deg >= 157.5) return "ew-resize";
+  if (deg < 67.5) return "nwse-resize";
+  if (deg < 112.5) return "ns-resize";
+  return "nesw-resize";
+}
+
+// Start a move (handle null), resize, or rotate drag. The drag replays
+// from the strokes as they were when the drag started, so every
+// pointermove is an exact transform of the original, not an accumulation
+// of deltas.
+function beginSelectDrag(point, handle) {
+  const strokes = selectionStrokes();
+  const geom = selectionGeometry();
+  if (!geom) return false;
+  const box = geom.box;
+  // The undo snapshot is taken lazily on the first updateSelectDrag,
+  // so a plain click that only selects does not push an undo entry or
+  // clear the redo stack.
+  const { width, height } = dimensions();
+  const group = strokes[0].group;
+  // The drag carries its own live copy of the group's box frame, so
+  // the box turns, moves, and grows with the group while it is
+  // dragged; endSelectDrag stores it back. A group with no frame is
+  // unrotated, so a rotate or resize drag starts from its
+  // axis-aligned bounds; a move needs no frame at all, since the
+  // bounds follow the points.
+  let frame = group ? state.groupFrames[group] : null;
+  if (!frame && handle) frame = { angle: 0, cxMm: geom.cxMm, cyMm: geom.cyMm, wMm: geom.wMm, hMm: geom.hMm };
+  // Rotation pivots on the centre of the bounding box, in mm so the
+  // angle is true on screen even when the bed isn't square.
+  const pivot = handle === "rotate"
+    ? { x: geom.cxMm, y: geom.cyMm }
+    : null;
+  state.selectDrag = {
+    snapshotTaken: false,
+    handle,
+    startPoint: point,
+    box,
+    angle: frame ? frame.angle : 0,
+    baseAngle: frame ? frame.angle : 0,
+    frame: frame ? { ...frame } : null,
+    frameStart: frame ? { ...frame } : null,
+    // Anchor is the corner/edge opposite the grabbed handle, in the
+    // box's own frame (local mm relative to the centre); a move has no
+    // anchor, and a rotation pivots on the centre instead. Resizing
+    // scales along the box's own axes, so a rotated group keeps its
+    // rotation while it grows.
+    anchorLocal: handle && handle !== "rotate" ? resizeAnchorLocal(geom, handle) : null,
+    pivot,
+    startAngle: pivot ? Math.atan2(point.y * height - pivot.y, point.x * width - pivot.x) : 0,
+    orig: strokes.map((stroke) => stroke.map((p) => ({ x: p.x, y: p.y }))),
+  };
+  return true;
+}
+
+// Opposite corner/edge of the grabbed handle, in local mm relative to
+// the box centre: the anchor a resize scales about.
+function resizeAnchorLocal(geom, handle) {
+  const hw = geom.wMm / 2, hh = geom.hMm / 2;
+  const ax = handle.includes("w") ? hw : handle.includes("e") ? -hw : 0;
+  const ay = handle.includes("n") ? hh : handle.includes("s") ? -hh : 0;
+  return { x: ax, y: ay };
+}
+
+function updateSelectDrag(point, shift = false) {
+  const drag = state.selectDrag;
+  if (!drag) return;
+  if (!drag.snapshotTaken) { snapshotDeep(); drag.snapshotTaken = true; }
+  const strokes = selectionStrokes();
+  const { width, height } = dimensions();
+  if (drag.handle === "rotate") {
+    // Rotate about the pivot, replayed from the drag-start points.
+    // Shift snaps the rotation to the nearest 15 degrees. The live
+    // angle is kept on the drag so the selection box turns with the
+    // group while it is dragged; endSelectDrag stores it per group.
+    let delta = Math.atan2(point.y * height - drag.pivot.y, point.x * width - drag.pivot.x) - drag.startAngle;
+    delta = Math.atan2(Math.sin(delta), Math.cos(delta));
+    if (shift) {
+      const step = Math.PI / 12;
+      delta = Math.round(delta / step) * step;
+    }
+    drag.angle = drag.baseAngle + delta;
+    if (drag.frame) drag.frame.angle = drag.angle;
+    const cos = Math.cos(delta), sin = Math.sin(delta);
+    strokes.forEach((stroke, index) => {
+      const orig = drag.orig[index];
+      for (let i = 0; i < stroke.length; i++) {
+        const ox = orig[i].x * width - drag.pivot.x, oy = orig[i].y * height - drag.pivot.y;
+        stroke[i].x = (drag.pivot.x + ox * cos - oy * sin) / width;
+        stroke[i].y = (drag.pivot.y + ox * sin + oy * cos) / height;
+      }
+    });
+    return;
+  }
+  let dx = 0, dy = 0, sx = 1, sy = 1;
+  if (!drag.handle) {
+    // Move: the group may hang off the bed, as long as part of it stays
+    // on — at least 10% of its own width/height (and at least ~1% of the
+    // bed, so a hairline still counts as on the page).
+    const minOverlapX = Math.max(0.1 * (drag.box.maxX - drag.box.minX), 0.01);
+    const minOverlapY = Math.max(0.1 * (drag.box.maxY - drag.box.minY), 0.01);
+    dx = Math.max(minOverlapX - drag.box.maxX, Math.min(1 - minOverlapX - drag.box.minX, point.x - drag.startPoint.x));
+    dy = Math.max(minOverlapY - drag.box.maxY, Math.min(1 - minOverlapY - drag.box.minY, point.y - drag.startPoint.y));
+    // The live frame follows the move, so the box tracks the group.
+    if (drag.frame) {
+      drag.frame.cxMm = drag.frameStart.cxMm + dx * width;
+      drag.frame.cyMm = drag.frameStart.cyMm + dy * height;
+    }
+  } else {
+    // Resize about the anchor, in the box's own frame: the pointer is
+    // brought into local mm (relative to the centre, un-rotated), the
+    // scale is worked out there, and each point is scaled about the
+    // anchor in that frame and rotated back. Corners scale uniformly
+    // (the axis that moved most wins); edges stretch one axis only.
+    // The scale never flips or vanishes (0.05–10x), and the group may
+    // grow off the bed as long as a strip of it stays on — if the
+    // candidate scale would push it fully off, back off toward no change.
+    const cos = Math.cos(drag.frameStart.angle), sin = Math.sin(drag.frameStart.angle);
+    const toLocal = (px, py) => {
+      const dx = px - drag.frameStart.cxMm, dy = py - drag.frameStart.cyMm;
+      return { x: dx * cos + dy * sin, y: -dx * sin + dy * cos };
+    };
+    const anchor = drag.anchorLocal;
+    const pointer = toLocal(point.x * width, point.y * height);
+    const axisScale = (pointerValue, anchorValue, low, high) => {
+      if (anchorValue === low) return (pointerValue - anchorValue) / (high - anchorValue);
+      if (anchorValue === high) return (anchorValue - pointerValue) / (anchorValue - low);
+      return 1;
+    };
+    const rawSx = axisScale(pointer.x, anchor.x, -drag.frameStart.wMm / 2, drag.frameStart.wMm / 2);
+    const rawSy = axisScale(pointer.y, anchor.y, -drag.frameStart.hMm / 2, drag.frameStart.hMm / 2);
+    const limitScale = (s) => Math.max(0.05, Math.min(10, s));
+    if (drag.handle.length === 2) {
+      const s = Math.abs(rawSx - 1) >= Math.abs(rawSy - 1) ? rawSx : rawSy;
+      sx = limitScale(s);
+      sy = limitScale(s);
+    } else if (drag.handle === "e" || drag.handle === "w") {
+      sx = limitScale(rawSx);
+    } else {
+      sy = limitScale(rawSy);
+    }
+    // The scaled box's corners, back in world mm, for the on-bed check.
+    const scaledCorners = (testSx, testSy) => {
+      const corners = [];
+      for (const [cu, cv] of [[-drag.frameStart.wMm / 2, -drag.frameStart.hMm / 2], [drag.frameStart.wMm / 2, -drag.frameStart.hMm / 2], [drag.frameStart.wMm / 2, drag.frameStart.hMm / 2], [-drag.frameStart.wMm / 2, drag.frameStart.hMm / 2]]) {
+        const su = anchor.x + (cu - anchor.x) * testSx;
+        const sv = anchor.y + (cv - anchor.y) * testSy;
+        corners.push({
+          x: (drag.frameStart.cxMm + su * cos - sv * sin) / width,
+          y: (drag.frameStart.cyMm + su * sin + sv * cos) / height,
+        });
+      }
+      return corners;
+    };
+    const staysOnBed = (corners) => {
+      const minX = Math.min(...corners.map((c) => c.x)), maxX = Math.max(...corners.map((c) => c.x));
+      const minY = Math.min(...corners.map((c) => c.y)), maxY = Math.max(...corners.map((c) => c.y));
+      return Math.min(maxX, 1) - Math.max(minX, 0) >= 0.05
+        && Math.min(maxY, 1) - Math.max(minY, 0) >= 0.05;
+    };
+    if (!staysOnBed(scaledCorners(sx, sy)) && staysOnBed(scaledCorners(1, 1))) {
+      let lo = 0, hi = 1; // t: 0 = candidate scale, 1 = no change (passes)
+      for (let i = 0; i < 12; i++) {
+        const mid = (lo + hi) / 2;
+        if (staysOnBed(scaledCorners(1 + (sx - 1) * mid, 1 + (sy - 1) * mid))) hi = mid; else lo = mid;
+      }
+      sx = 1 + (sx - 1) * hi;
+      sy = 1 + (sy - 1) * hi;
+    }
+    // The live frame follows the resize: the box grows about the
+    // anchor in its own frame, so its centre shifts with it.
+    if (drag.frame) {
+      const f = drag.frameStart;
+      const lu = anchor.x * (1 - sx);
+      const lv = anchor.y * (1 - sy);
+      drag.frame.wMm = f.wMm * sx;
+      drag.frame.hMm = f.hMm * sy;
+      drag.frame.cxMm = f.cxMm + lu * cos - lv * sin;
+      drag.frame.cyMm = f.cyMm + lu * sin + lv * cos;
+    }
+  }
+  strokes.forEach((stroke, index) => {
+    const orig = drag.orig[index];
+    for (let i = 0; i < stroke.length; i++) {
+      const ox = orig[i].x * width, oy = orig[i].y * height;
+      let nx, ny;
+      if (!drag.handle) {
+        // Move: translate in world mm.
+        nx = ox + dx * width;
+        ny = oy + dy * height;
+      } else {
+        // Resize: scale about the anchor in the box's own frame.
+        const f = drag.frameStart;
+        const cos = Math.cos(f.angle), sin = Math.sin(f.angle);
+        const lx = (ox - f.cxMm) * cos + (oy - f.cyMm) * sin;
+        const ly = -(ox - f.cxMm) * sin + (oy - f.cyMm) * cos;
+        const su = drag.anchorLocal.x + (lx - drag.anchorLocal.x) * sx;
+        const sv = drag.anchorLocal.y + (ly - drag.anchorLocal.y) * sy;
+        nx = f.cxMm + su * cos - sv * sin;
+        ny = f.cyMm + su * sin + sv * cos;
+      }
+      // No clamp to [0,1]: points may sit off the bed, and only the
+      // on-bed part plots (generateGcode clips). The move/resize clamps
+      // above are what keep part of the group on the page.
+      stroke[i].x = nx / width;
+      stroke[i].y = ny / height;
+    }
+  });
+}
+
+function endSelectDrag() {
+  const drag = state.selectDrag;
+  // A finished drag stores the group's box frame back, so the box
+  // keeps the group's new angle, position, and size when it is
+  // selected again later (and undo, which restores the pre-drag
+  // snapshot, restores the old frame with it).
+  if (drag && drag.frame) {
+    const strokes = selectionStrokes();
+    const group = strokes.length ? strokes[0].group : null;
+    if (group) {
+      const angle = Math.atan2(Math.sin(drag.frame.angle), Math.cos(drag.frame.angle));
+      state.groupFrames[group] = { ...drag.frame, angle };
+    }
+  }
+  state.selectDrag = null;
+  render();
+  updateUi();
+}
+
+function deleteSelection() {
+  const strokes = selectionStrokes();
+  if (!strokes.length) return;
+  snapshotDeep();
+  markGalleryCopyEdited();
+  state.strokes = state.strokes.filter((stroke) => !strokes.includes(stroke));
+  clearSelection();
+  render();
+  updateUi();
+}
+
+// Arrow keys nudge the selection, PowerPoint-style: 0.2 mm, or 2 mm
+// with Shift. The move is clamped like a drag so the group can't be
+// nudged entirely off the bed.
+function nudgeSelection(dxMm, dyMm) {
+  const strokes = selectionStrokes();
+  const box = groupBBox(strokes);
+  if (!box) return;
+  const { width, height } = dimensions();
+  const minOverlapX = Math.max(0.1 * (box.maxX - box.minX), 0.01);
+  const minOverlapY = Math.max(0.1 * (box.maxY - box.minY), 0.01);
+  const dx = Math.max(minOverlapX - box.maxX, Math.min(1 - minOverlapX - box.minX, dxMm / width));
+  const dy = Math.max(minOverlapY - box.maxY, Math.min(1 - minOverlapY - box.minY, dyMm / height));
+  if (!dx && !dy) return;
+  snapshotDeep();
+  markGalleryCopyEdited();
+  for (const stroke of strokes) for (const point of stroke) { point.x += dx; point.y += dy; }
+  // The live frame follows the move, so the box tracks the group — a
+  // nudge used to move the drawing out of its own selection box,
+  // because the frame centre never moved with the strokes.
+  const movedGroups = new Set(strokes.map((s) => s.group).filter(Boolean));
+  for (const group of movedGroups) {
+    const frame = state.groupFrames[group];
+    if (frame) { frame.cxMm += dx * width; frame.cyMm += dy * height; }
+  }
+  render();
+  updateUi();
+}
+
 
 function addPoint(event) {
   const point = normalizedEventPoint(event);
@@ -836,8 +1540,14 @@ function eraseStrokeAt(stroke, center) {
   for (const piece of pieces) {
     if (stroke.shape) piece.shape = true;
     if (stroke.squiggle) piece.squiggle = true;
+    // Fragments of an import stay in its group, so the select tool
+    // still grabs what is left of the import as one object.
+    if (stroke.group) piece.group = stroke.group;
+    if (stroke.splitIds) piece.splitIds = [...stroke.splitIds];
   }
-  return pieces;
+  // The erased gap between fragments stays empty; tag them so the
+  // relationship survives undo and saves.
+  return tagSplitPieces(pieces, "erase");
 }
 
 function eraseAt(point) {
@@ -963,6 +1673,14 @@ function hatchStrokes(inside) {
   return strokes;
 }
 
+// Imported SVG fills hatch through fill-path.js: solid areas get the
+// connected diagonal hatch (wall-hugging connectors, sub-pixel run
+// endpoints), narrow traced ribbons thin to a centerline. Same spacing
+// as the canvas fill tool, so an imported fill looks like a filled one.
+function svgFillStrokes(inside, outlines, alpha, boundary) {
+  return PlotterFill.svgFillStrokes(inside, FILL_RASTER, FILL_SPACING, FILL_EDGE_GAP, FILL_CONNECT_MAX, outlines, alpha, boundary);
+}
+
 function fillAt(point) {
   const size = FILL_RASTER;
   const x = Math.min(size - 1, Math.floor(point.x * size));
@@ -982,14 +1700,18 @@ function fillAt(point) {
 }
 
 function setDrawingTool(tool) {
-  if (!["pencil", "line", "rectangle", "ellipse", "fill", "eraser"].includes(tool)) return;
+  if (!["select", "pencil", "line", "rectangle", "ellipse", "fill", "eraser"].includes(tool)) return;
   state.drawingTool = tool;
+  const hadSelection = state.selection.length > 0;
+  clearSelection();
+  canvas.style.cursor = "";
   plottingBed.classList.toggle("using-eraser", tool === "eraser");
   for (const button of $$('[data-drawing-tool]')) {
     const active = button.dataset.drawingTool === tool;
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   }
+  if (hadSelection) render();
   logLine("DRAW", `tool=${tool}`);
 }
 
@@ -999,8 +1721,28 @@ canvas.addEventListener("pointerdown", (event) => {
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
   const point = normalizedEventPoint(event);
+  if (state.drawingTool === "select") {
+    const bounds = canvas.getBoundingClientRect();
+    const screenPoint = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+    const handle = handleAt(screenPoint);
+    if (handle) {
+      markGalleryCopyEdited();
+      if (beginSelectDrag(point, handle)) { canvas.style.cursor = handleCursor(handle); render(); }
+      return;
+    }
+    const hit = selectableStrokeAt(point);
+    if (hit) {
+      if (!selectionStrokes().includes(hit)) selectStrokes(groupOf(hit));
+      markGalleryCopyEdited();
+      if (beginSelectDrag(point, null)) { canvas.style.cursor = "move"; render(); }
+      return;
+    }
+    clearSelection();
+    render();
+    return;
+  }
   if (state.drawingTool === "eraser") {
-    state.eraserStartStrokes = state.strokes;
+    state.eraserStartStrokes = state.strokes.some((stroke) => stroke.group) ? captureUndoState() : state.strokes;
     state.eraserLastPoint = point;
     state.eraserChanged = false;
     if (eraseAt(point)) {
@@ -1020,6 +1762,19 @@ canvas.addEventListener("pointerdown", (event) => {
 });
 
 canvas.addEventListener("pointermove", (event) => {
+  if (state.selectDrag) {
+    event.preventDefault();
+    updateSelectDrag(normalizedEventPoint(event), event.shiftKey);
+    render();
+    return;
+  }
+  // Select tool: hover cursor shows what a click would do.
+  if (state.drawingTool === "select" && !state.activeStroke) {
+    const bounds = canvas.getBoundingClientRect();
+    const handle = handleAt({ x: event.clientX - bounds.left, y: event.clientY - bounds.top });
+    canvas.style.cursor = handle ? handleCursor(handle) : selectableStrokeAt(normalizedEventPoint(event)) ? "move" : "";
+    return;
+  }
   if (state.eraserStartStrokes) {
     event.preventDefault();
     const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
@@ -1038,6 +1793,11 @@ canvas.addEventListener("pointermove", (event) => {
 });
 
 function finishStroke(event) {
+  if (state.selectDrag) {
+    if (event && canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    endSelectDrag();
+    return;
+  }
   if (state.eraserStartStrokes) {
     finishErasing(event);
     return;
@@ -1063,8 +1823,9 @@ for (const button of $$('[data-drawing-tool]')) {
 function undo() {
   if (!state.undoStack.length) return;
   markGalleryCopyEdited();
-  state.redoStack.push(state.strokes);
-  state.strokes = state.undoStack.pop();
+  clearSelection();
+  state.redoStack.push(captureUndoState());
+  restoreUndoState(state.undoStack.pop());
   render();
   updateUi();
 }
@@ -1072,8 +1833,9 @@ function undo() {
 function redo() {
   if (!state.redoStack.length) return;
   markGalleryCopyEdited();
-  state.undoStack.push(state.strokes);
-  state.strokes = state.redoStack.pop();
+  clearSelection();
+  state.undoStack.push(captureUndoState());
+  restoreUndoState(state.redoStack.pop());
   render();
   updateUi();
 }
@@ -1082,6 +1844,7 @@ function clearDrawing() {
   if (!state.strokes.length) return;
   snapshot();
   markGalleryCopyEdited();
+  clearSelection();
   state.strokes = [];
   setSquiggleSource(null);
   render();
@@ -1192,6 +1955,7 @@ function setSquiggleSource(image) {
 
 function regenerateSquiggle() {
   if (!state.sourceImage) return;
+  clearSelection();
   state.strokes = squiggleStrokes(state.sourceImage);
   state.undoStack = [];
   state.redoStack = [];
@@ -1664,6 +2428,7 @@ async function openPremade(drawing, button) {
     const strokes = parsePremadeGcode(gcode);
     setSquiggleSource(null);
     clearGalleryDrawing();
+    clearSelection();
     state.premadeSource = drawing.name;
     state.strokes = strokes;
     state.undoStack = [];
@@ -1911,6 +2676,7 @@ function openGalleryDrawing(drawing) {
   squigglePanel.classList.add("hidden");
   state.galleryDrawing = { ...drawing };
   state.galleryCopyDirty = false;
+  clearSelection();
   state.strokes = deserializeStrokes(drawing.strokes);
   state.undoStack = [];
   state.redoStack = [];
@@ -2075,6 +2841,29 @@ $("#saveDrawingModal").addEventListener("click", (event) => {
 });
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !$("#saveDrawingModal").classList.contains("hidden")) closeSaveDrawingModal();
+  // Drawing-tool shortcuts. Only on the draw view, and never while
+  // typing in a field, holding a modifier, or with a dialog open.
+  // Tools: V select, P pencil, L line, R rectangle, E ellipse, F fill,
+  // X eraser. With Select: arrows nudge, Delete removes, Escape clears.
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (views.draw.classList.contains("hidden")) return;
+  if (!$("#saveDrawingModal").classList.contains("hidden")) return;
+  const target = event.target;
+  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+  const toolKeys = { v: "select", p: "pencil", l: "line", r: "rectangle", e: "ellipse", f: "fill", x: "eraser" };
+  const key = event.key.toLowerCase();
+  if (key === "escape") { if (state.selection.length) { clearSelection(); render(); } return; }
+  if ((key === "delete" || key === "backspace") && state.drawingTool === "select") { deleteSelection(); return; }
+  if (key.startsWith("arrow") && state.drawingTool === "select" && state.selection.length) {
+    event.preventDefault();
+    const step = event.shiftKey ? 2 : 0.2;
+    nudgeSelection(
+      key === "arrowright" ? step : key === "arrowleft" ? -step : 0,
+      key === "arrowdown" ? step : key === "arrowup" ? -step : 0,
+    );
+    return;
+  }
+  if (toolKeys[key]) setDrawingTool(toolKeys[key]);
 });
 $("#gallerySort").addEventListener("change", loadGallery);
 $("#deleteAllDrawings").addEventListener("click", deleteAllGalleryDrawings);
@@ -2086,6 +2875,7 @@ $("#goDraw").addEventListener("click", () => {
   if (state.sourceImage || state.galleryDrawing || state.premadeSource) {
     setSquiggleSource(null);
     clearGalleryDrawing();
+    clearSelection();
     state.premadeSource = null;
     state.strokes = [];
     state.undoStack = [];
@@ -2101,11 +2891,13 @@ $("#goPremade").addEventListener("click", () => showView("premade"));
 $("#backFromDraw").addEventListener("click", () => {
   if (state.galleryDrawing) {
     clearGalleryDrawing();
+    clearSelection();
     state.strokes = [];
     showView("premade");
     updateUi();
   } else if (state.premadeSource) {
     setSquiggleSource(null);
+    clearSelection();
     state.premadeSource = null;
     state.strokes = [];
     state.undoStack = [];
@@ -2280,6 +3072,76 @@ for (const id of PERSISTED_SETTING_IDS) {
   const input = document.getElementById(id);
   input.addEventListener(input.type === "checkbox" || input.tagName === "SELECT" ? "change" : "input", saveAppSettings);
 }
+
+/* ---------- SVG import ---------- */
+
+for (const selector of ["#goSvg", "#importSvgButton"]) {
+  $(selector).addEventListener("click", () => $("#svgFile").click());
+}
+// Load SVG text through the monochrome importer (svg-import.js): shapes
+// become strokes in the one pen, solid fills hatch, white fills stay
+// blank paper, and lines behind a later opaque fill are removed. File
+// imports are additive (`{ additive: true }`): they land on top of
+// whatever is already on the pane instead of clearing it, so several
+// SVGs can be collaged. Every import fits the full bed, first or not,
+// stacked exactly on top of the last — drag the top one away with the
+// select tool to get at the layer underneath.
+async function importSvgText(text, name, options = {}) {
+  const { width: bedWidth, height: bedHeight } = dimensions();
+  const importProgress = $("#importProgress");
+  // importSvg yields between chunks, so this stays live on big files
+  // instead of freezing the tab until the whole import lands.
+  const onProgress = (done, total, label) => {
+    importProgress.textContent = total > 0 ? `${label}… ${Math.round((done / total) * 100)}%` : `${label}…`;
+    importProgress.classList.remove("hidden");
+  };
+  const parsed = await PlotterSvg.importSvg(text, svgFillStrokes, onProgress);
+  const imported = PlotterSvg.fitToBed(parsed, bedWidth, bedHeight);
+  const groupId = nextGroupId();
+  for (const stroke of imported) stroke.group = groupId;
+  // Replace the current artwork only after the complete import succeeds.
+  snapshot();
+  setSquiggleSource(null);
+  const additive = options.additive === true && state.strokes.length > 0;
+  if (additive) {
+    markGalleryCopyEdited();
+    state.premadeSource = null;
+    state.strokes = state.strokes.concat(imported);
+  } else {
+    clearGalleryDrawing();
+    state.premadeSource = null;
+    state.strokes = imported;
+  }
+  state.activeStroke = null;
+  setDrawingTool("select");
+  selectStrokes(imported);
+  showView("draw");
+  render(); updateUi();
+  const skipped = imported.skippedText > 0 ? `, ignored ${imported.skippedText} text label${imported.skippedText === 1 ? "" : "s"}` : "";
+  showToast(`${additive ? "Added" : "Imported"} ${name} — ${imported.length} paths${skipped}`);
+  logLine("SVG", `${additive ? "added" : "imported"} ${name}: ${imported.length} paths, ${imported.reduce((sum, stroke) => sum + stroke.length, 0)} points${skipped}`);
+  // NOTE: this does not hide #importProgress. The caller hides it last,
+  // after re-enabling its own buttons, so the progress line's final
+  // mutation happens with the buttons already restored (the browser
+  // checks wait on exactly that ordering).
+}
+
+$("#svgFile").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  $("#importSvgButton").disabled = true;
+  $("#goSvg").disabled = true;
+  try {
+    await importSvgText(await file.text(), file.name, { additive: true });
+  } catch (error) {
+    showToast(error.message || "Could not import this SVG.", "error");
+  } finally {
+    event.target.value = "";
+    $("#importSvgButton").disabled = false;
+    $("#goSvg").disabled = false;
+    $("#importProgress").classList.add("hidden");
+  }
+});
 
 window.addEventListener("resize", resizeCanvas);
 showView("splash");

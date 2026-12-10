@@ -114,6 +114,7 @@
         <h2 class="splash-title">Plot something</h2>
         <div class="splash-buttons">
           <button class="splash-btn" id="goDraw" type="button"><span class="splash-emoji">✏️</span> Draw a picture</button>
+          <button class="splash-btn" id="goSvg" type="button"><span class="splash-emoji">📐</span> Import an SVG</button>
           <button class="splash-btn" id="goSelfie" type="button"><span class="splash-emoji">🤳</span> Take a selfie</button>
           <button class="splash-btn" id="goPremade" type="button"><span class="splash-emoji">🖼️</span> Pick a premade picture</button>
         </div>
@@ -122,7 +123,11 @@
       <section class="view hidden" id="viewDraw">
         <div class="view-top">
           <button class="ghost" id="backFromDraw" type="button">← Back</button>
+          <button id="importSvgButton" type="button">Import SVG</button>
         </div>
+
+        <input id="svgFile" class="hidden" type="file" accept=".svg,image/svg+xml" aria-label="Choose an SVG" />
+        <div class="import-progress hidden" id="importProgress" role="status" aria-live="polite"></div>
 
         <div class="squiggle-panel hidden" id="squigglePanel">
           <label>Lines <input type="range" id="sqLines" min="10" max="60" step="1" value="40" /><output id="sqLinesValue">40</output></label>
@@ -152,6 +157,7 @@
         </div>
 
         <div class="drawing-tools" id="drawingTools" role="toolbar" aria-label="Drawing tools">
+          <button data-drawing-tool="select" type="button" aria-pressed="false">↖ Select</button>
           <button class="active" data-drawing-tool="pencil" type="button" aria-pressed="true">✏️ Pencil</button>
           <button data-drawing-tool="line" type="button" aria-pressed="false">╱ Line</button>
           <button data-drawing-tool="rectangle" type="button" aria-pressed="false">▭ Rectangle</button>
@@ -159,6 +165,8 @@
           <button data-drawing-tool="fill" type="button" aria-pressed="false">▨ Fill</button>
           <button data-drawing-tool="eraser" type="button" aria-pressed="false">⌫ Eraser</button>
         </div>
+
+        <p class="shortcut-help">With Select, drag an import to move it, drag a handle to resize it, drag the circle above it to rotate it, arrow keys nudge it, Delete removes it.</p>
 
         <div class="canvas-actions">
           <button id="undoButton" type="button" disabled>↩︎ Undo</button>
@@ -269,6 +277,8 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="fill-path.js"></script>
+    <script src="svg-import.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

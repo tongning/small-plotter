@@ -102,14 +102,26 @@ function cleanDrawing(input) {
     if (!stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) throw httpError(400, "Drawing contains an invalid stroke.");
     pointCount += stroke.points.length;
     if (pointCount > MAX_POINTS) throw httpError(400, "Drawing has too many points.");
+    const splitIds = Array.isArray(stroke.splitIds)
+      ? stroke.splitIds.filter((id) => typeof id === "string" && /^[a-z]+-\d+$/.test(id)).slice(0, 16)
+      : [];
     return {
       points: stroke.points.map((point) => {
         const x = Number(point?.x);
         const y = Number(point?.y);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw httpError(400, "Drawing contains an invalid point.");
-        return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+        // Points may sit off the bed: a select drag can hang an imported
+        // SVG partly off the paper, and only the on-bed part plots.
+        // Clamping to [0,1] here would squash the off-bed part onto the
+        // edge and add ink along it when the drawing is reopened, so
+        // keep the coordinates, bounded to a sane range.
+        return { x: Math.min(10, Math.max(-10, x)), y: Math.min(10, Math.max(-10, y)) };
       }),
       shape: Boolean(stroke.shape),
+      // An imported SVG's group id, so reopening the drawing can still
+      // select/move/resize the import as one object.
+      ...(typeof stroke.group === "string" && /^import-[a-z0-9-]{1,64}$/i.test(stroke.group) ? { group: stroke.group } : {}),
+      ...(splitIds.length ? { splitIds } : {}),
     };
   });
   const drawing = {
