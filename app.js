@@ -3078,6 +3078,21 @@ for (const id of PERSISTED_SETTING_IDS) {
 for (const selector of ["#goSvg", "#importSvgButton"]) {
   $(selector).addEventListener("click", () => $("#svgFile").click());
 }
+// Read an SVG file as text, transparently decompressing .svgz (gzip)
+// files, which Inkscape and friends produce and a plain text read would
+// hand the importer as binary garbage.
+async function readSvgFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (typeof DecompressionStream === "undefined") {
+      throw new Error("This is a compressed SVG (.svgz) and this browser cannot decompress it. Unzip it first.");
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).text();
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 // Load SVG text through the monochrome importer (svg-import.js): shapes
 // become strokes in the one pen, solid fills hatch, white fills stay
 // blank paper, and lines behind a later opaque fill are removed. File
@@ -3117,7 +3132,27 @@ async function importSvgText(text, name, options = {}) {
   selectStrokes(imported);
   showView("draw");
   render(); updateUi();
-  const skipped = imported.skippedText > 0 ? `, ignored ${imported.skippedText} text label${imported.skippedText === 1 ? "" : "s"}` : "";
+  // The importer degrades instead of rejecting: say what was dropped or
+  // approximated so a missing label/effect is not a silent surprise.
+  const notes = [];
+  const skippedInfo = imported.skipped;
+  if (skippedInfo) {
+    const ignored = [];
+    const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+    if (skippedInfo.text) ignored.push(plural(skippedInfo.text, "text label"));
+    const elementCount = Object.values(skippedInfo.elements).reduce((sum, count) => sum + count, 0);
+    if (elementCount) ignored.push(plural(elementCount, "unsupported element"));
+    if (skippedInfo.invalidPaths) ignored.push(plural(skippedInfo.invalidPaths, "invalid path"));
+    if (skippedInfo.paintDropped) ignored.push(plural(skippedInfo.paintDropped, "unresolvable paint"));
+    if (ignored.length) notes.push(`ignored ${ignored.join(", ")}`);
+    if (skippedInfo.paint) notes.push("gradients/patterns treated as solid");
+    if (skippedInfo.dashes) notes.push("dashes drawn solid");
+    if (skippedInfo.markers) notes.push("arrow markers dropped");
+    if (skippedInfo.effects) notes.push("clips/masks/filters ignored");
+  } else if (imported.skippedText > 0) {
+    notes.push(`ignored ${imported.skippedText} text label${imported.skippedText === 1 ? "" : "s"}`);
+  }
+  const skipped = notes.length ? `; ${notes.join("; ")}` : "";
   showToast(`${additive ? "Added" : "Imported"} ${name} — ${imported.length} paths${skipped}`);
   logLine("SVG", `${additive ? "added" : "imported"} ${name}: ${imported.length} paths, ${imported.reduce((sum, stroke) => sum + stroke.length, 0)} points${skipped}`);
   // NOTE: this does not hide #importProgress. The caller hides it last,
@@ -3132,7 +3167,7 @@ $("#svgFile").addEventListener("change", async (event) => {
   $("#importSvgButton").disabled = true;
   $("#goSvg").disabled = true;
   try {
-    await importSvgText(await file.text(), file.name, { additive: true });
+    await importSvgText(await readSvgFile(file), file.name, { additive: true });
   } catch (error) {
     showToast(error.message || "Could not import this SVG.", "error");
   } finally {

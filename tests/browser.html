@@ -70,14 +70,36 @@ document.querySelector('#app').onload = async ({ target }) => {
     paths = await convert(svg('<line x1="10" y1="50" x2="90" y2="50" stroke="black" stroke-width="2"/><rect x="40" y="30" width="20" height="40" fill="red"/>'));
     check(paths.length > 2, 'Opaque colored fill still hatches in the one pen');
     check(paths.every(p => p.every(pt => !(pt.x > 0.4 && pt.x < 0.6 && Math.abs(pt.y - 0.5) < 0.02)) || p.length > 2), 'Stroke behind an opaque colored fill is hidden');
-    for (const [body, label] of [
-      ['<defs><linearGradient id="g"><stop stop-color="red"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/>', 'Unsupported gradients report an error'],
-      ['<path fill="none" stroke="red" stroke-dasharray="2 2" d="M0 0L100 100"/>', 'Dashed paths report an error'],
-      ['<image href="x.png" width="10" height="10"/>', 'Embedded images report an error']
-    ]) {
-      let rejected = false;
-      try { await convert(svg(body)); } catch { rejected = true; }
-      check(rejected, label);
+    // Unsupported content degrades instead of rejecting the file.
+    paths = await convert(svg('<defs><linearGradient id="g"><stop stop-color="red"/><stop stop-color="blue"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/>'));
+    check(paths.length > 0 && paths.skipped.paint === 1, 'Gradient fills import as solid hatch');
+    paths = await convert(svg('<defs><linearGradient id="g"><stop stop-color="white"/></linearGradient></defs><line x1="10" y1="50" x2="90" y2="50" stroke="black" stroke-width="2"/><rect x="40" y="30" width="20" height="40" fill="url(#g)"/>'));
+    check(paths.length === 2, 'White gradient fill stays blank paper and occludes');
+    paths = await convert(svg('<defs><pattern id="p" width="8" height="8"><rect width="8" height="8" fill="green"/></pattern></defs><rect width="100" height="100" fill="url(#p)"/>'));
+    check(paths.length > 0 && paths.skipped.paint === 1, 'Pattern fills import as solid hatch');
+    paths = await convert(svg('<path fill="none" stroke="red" stroke-dasharray="2 2" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths.skipped.dashes === 1, 'Dashed paths import drawn solid');
+    paths = await convert(svg('<defs><marker id="m"><path d="M0 0L10 5L0 10Z"/></marker><clipPath id="c"><rect width="50" height="50"/></clipPath><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><path fill="none" stroke="red" marker-end="url(#m)" clip-path="url(#c)" filter="url(#f)" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths.skipped.markers === 1 && paths.skipped.effects === 1, 'Markers, clips and filters are dropped, shape still imports');
+    paths = await convert('<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="1000" height="1000"><defs id="defs1"/><sodipodi:namedview id="nv" pagecolor="#ffffff" inkscape:zoom="1"/><path fill="none" stroke="#ff0000" d="M0 0L1000 1000"/><plotdata application="nextdraw" layer="-2"/></svg>');
+    check(paths.length === 1 && paths.skipped.elements.namedview === 1 && paths.skipped.elements.plotdata === 1, 'Editor elements (namedview, plotdata) are ignored');
+    paths = await convert(svg('<image href="photo.png" width="50" height="50"/><foreignObject width="50" height="50"><div>hi</div></foreignObject><a href="https://example.com"><path fill="none" stroke="red" d="M0 0L100 100"/></a>'));
+    check(paths.length === 1 && paths.skipped.elements.image === 1 && paths.skipped.elements.foreignObject === 1, 'Images and foreignObject are skipped, link-wrapped paths import');
+    paths = await convert(svg('<defs><path id="seg" d="M0 0L40 0" fill="none"/><symbol id="box" viewBox="0 0 10 10"><rect x="0" y="0" width="10" height="10" fill="none" stroke="blue"/></symbol></defs><use href="#seg" x="10" y="20" stroke="red"/><use href="#box" x="50" y="50" width="40" height="40"/><use href="https://example.com/x.svg#y"/>'));
+    check(paths.length === 2 && Math.abs(paths[0][0].x - .1) < .001 && Math.abs(paths[0][0].y - .2) < .001 && paths.skipped.elements.use === 1, 'Use and symbol references expand, external uses are skipped');
+    paths = await convert(svg('<path fill="none" stroke="red" d="M0 0L"/><path fill="none" stroke="blue" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths.skipped.invalidPaths === 1, 'One invalid path does not sink the rest of the file');
+    paths = await convert('<svg xmlns="http://www.w3.org/2000/svg"><path fill="none" stroke="red" d="M10 10L90 90"/></svg>');
+    check(paths.length === 1, 'SVG with no viewBox or size falls back to the artwork bounds');
+    paths = await convert('<!doctype html><html><body><svg viewBox="0 0 100 100"><path fill="none" stroke="red" d="M0 0L100 100"/></svg></body></html>');
+    check(paths.length === 1, 'HTML page with inline SVG is salvaged');
+    paths = await convert('<path fill="none" stroke="red" d="M0 0L100 100"/>');
+    check(paths.length === 1, 'Bare SVG fragment without a root imports');
+    paths = await convert(svg('<g>'.repeat(1500) + '<path fill="none" stroke="red" d="M0 0L50 50"/>' + '</g>'.repeat(1500) + '<path fill="none" stroke="blue" d="M0 100L100 0"/>'));
+    check(paths.length === 1, 'Pathologically deep nesting does not kill the import');
+    {
+      const gz = await new Response(new Blob([svg('<path d="M0 0L1 1"/>')]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+      check((await w.readSvgFile(new w.File([gz], 'x.svgz'))).includes('<svg'), 'Compressed .svgz files decompress');
     }
     paths = await convert(svg('<text x="0" y="20">Hi</text><path fill="none" stroke="red" d="M0 0L100 100"/>'));
     check(paths.length === 1 && paths.skippedText === 1, 'Text elements are ignored instead of rejecting the import');
